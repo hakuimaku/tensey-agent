@@ -31,6 +31,44 @@ reasoning and usage fields. SSE framing and the `[DONE]` marker are omitted.
 Errors go to stderr. Check the exit code before treating partial output as
 complete.
 
+## Conversations and memory
+
+```sh
+id=$(tensey-agent conversation create)
+tensey-agent conversation rename "$id" "Linux setup"
+tensey-agent ask --conversation "$id" "My workstation is named Orion."
+tensey-agent ask --conversation "$id" "What is my workstation called?"
+tensey-agent conversation list
+tensey-agent conversation show "$id"
+tensey-agent conversation delete "$id"
+```
+
+Only `ask --conversation ID` saves turns. The prompt and assistant text are
+stored together after the backend sends `finish_reason=stop` and `[DONE]`.
+Empty, interrupted, failed or token-limited responses are excluded. Separate
+reasoning fields are never saved.
+
+```sh
+note=$(tensey-agent memory add "I use Arch Linux")
+tensey-agent memory list
+tensey-agent memory edit "$note" "I use Arch Linux on Orion"
+tensey-agent ask "Which Linux distribution do I use?"
+tensey-agent memory delete "$note"
+```
+
+Notes are entered manually and shared across conversations, including prompts
+without a conversation ID. Matching scans notes for words in the prompt,
+ignoring case, accents and common English and Vietnamese words. More matching
+words rank first, followed by the fraction of the note matched and the newer
+ID. There is no translation or semantic search.
+
+The two SQLite files, `history.sqlite3` and `memory.sqlite3`, contain plain
+text under `$XDG_STATE_HOME/tensey-agent` (default
+`~/.local/state/tensey-agent`). Deleting a conversation removes its turns
+and leaves notes intact. With `history.enabled = false`, `ask` rejects
+`--conversation`. With `memory.enabled = false`, it skips note retrieval.
+Management commands remain available in both cases.
+
 ## Configuration
 
 [config.example.toml](config.example.toml) contains the packaged defaults.
@@ -52,8 +90,14 @@ without starting a service or checking local files.
 `[prompt].system` and all `[inference]` settings apply to the next request.
 The client sends the same messages and sampling options to the backend's
 `/v1/chat/completions/input_tokens` and `/v1/chat/completions` endpoints.
-It rejects requests when the templated input plus `max_tokens` exceeds
-`runtime.ctx_size`. Context shifting is disabled.
+It reserves `max_tokens` for output and counts the system prompt and current
+user message first. If these alone exceed `runtime.ctx_size`, the request
+fails without truncation. Whole turns are added newest first up to
+`history.max_context_tokens`, then relevant notes up to
+`memory.max_context_tokens`. Both limits include the extra tokens measured
+after template expansion. The final message order is system prompt with
+notes, history in chronological order, then the unchanged user prompt.
+Context shifting is disabled.
 
 In `[runtime]`, an empty `chat_template` uses the GGUF template. You can
 supply a template name or inline Jinja. `reasoning` defaults to `"off"` and
