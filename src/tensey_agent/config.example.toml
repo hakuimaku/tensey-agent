@@ -1,0 +1,37 @@
+# Relative paths start at $XDG_DATA_HOME/tensey-agent (usually ~/.local/share/tensey-agent).
+[model]
+path = "models/gemma-4-E2B-it-Q4_K_M.gguf"
+
+[runtime]
+server_bin = "bin/llama-server"
+port = 8090
+threads = 6
+gpu_layers = 0
+ctx_size = 4096
+batch_size = 512
+startup_timeout = 60
+request_timeout = 180
+
+[inference]
+max_tokens = 1024
+temperature = 0.7
+top_p = 0.95
+top_k = 40
+min_p = 0.05
+repeat_penalty = 1.1
+seed = -1
+
+[prompt]
+system = ""
+
+[history]
+enabled = true
+max_context_tokens = 1536
+
+[memory]
+enabled = true
+max_context_tokens = 512
+
+[safety]
+max_temperature = 82
+min_available_ram_mb = 3072
