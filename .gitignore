@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local LLM weights, runtime state, and secrets
+.env
+.env.*
+!.env.example
+*.gguf
+*.bin
+*.log
+*.pid
+storage/
+temp/
+GEMINI.md
+AGENTS.md
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Private report documents
+*.docx
+*.odt
+*.pdf
+
+# Private UML diagrams
+*.drawio
+
+# Generated local benchmark artifacts
+/benchmark_results/
