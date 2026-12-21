@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -47,6 +48,17 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(reply["error"]["exit_code"], code)
             return reply["error"]["code"]
         return reply["data"]
+
+    def test_source_cli_without_site_packages(self):
+        package = Path(__file__).resolve().parents[1] / "src" / "tensey_agent"
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", package, "config", "get"],
+            cwd=self.path.parent.parent,
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+        self.assertEqual(json.loads(result.stdout)["data"], get_config())
 
     def test_every_setting_can_round_trip_through_cli(self):
         initial = self.cli("config", "get")

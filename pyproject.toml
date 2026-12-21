@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensey-agent"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Standalone local LLM configuration and CLI for Linux"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,6 +13,9 @@ dependencies = []
 
 [project.scripts]
 tensey-agent = "tensey_agent.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "tensey_agent.__version__"}
 
 [tool.setuptools.package-data]
 tensey_agent = ["config.example.toml"]
