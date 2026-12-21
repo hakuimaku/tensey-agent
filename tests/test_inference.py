@@ -8,7 +8,7 @@ from email.message import Message
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from tensey_agent import inference, runtime
+from tensey_agent import inference, runtime, storage
 from tensey_agent.client import CHAT, Client
 from tensey_agent.config import load_config
 
@@ -16,8 +16,12 @@ from tensey_agent.config import load_config
 class InferenceTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
-        with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}):
-            self.config = load_config()
+        self.enterContext(
+            patch.dict(
+                os.environ, {"XDG_CONFIG_HOME": directory, "XDG_STATE_HOME": directory}
+            )
+        )
+        self.config = load_config()
         self.service = runtime.Service(42, "original", {})
         session = nullcontext((self.config, self.service, 43))
         self.enterContext(
@@ -47,6 +51,57 @@ class InferenceTests(unittest.TestCase):
             },
         )
         self.verify.assert_called_once_with(self.service, 43)
+
+    def test_only_complete_turns_are_saved(self):
+        cid = storage.create_conversation()
+        prompt = "  Hello\n"
+
+        def stream(body, emit):
+            emit(b'{"reasoning_content":"trace"}', "")
+            emit(b"{}", " Xin")
+            emit(b"{}", " chào\n")
+            return "stop"
+
+        self.client.stream.side_effect = stream
+        inference.ask(prompt, Mock(), conversation_id=cid)
+        inference.ask(prompt, Mock())
+        self.assertEqual(len(storage.conversations()), 1)
+        with storage.conversation(cid) as (_, turns):
+            self.assertEqual(list(turns), [(prompt, " Xin chào\n")])
+
+    def test_interrupted_or_truncated_output_never_creates_a_turn(self):
+        cid = storage.create_conversation()
+        for error in (KeyboardInterrupt, RuntimeError, BrokenPipeError):
+
+            def fail(body, emit, failure=error):
+                emit(b"{}", "partial")
+                raise failure
+
+            self.client.stream.side_effect = fail
+            with self.subTest(error=error), self.assertRaises(error):
+                inference.ask("hello", Mock(), conversation_id=cid)
+
+        def truncated(body, emit):
+            emit(b"{}", "partial")
+            return "length"
+
+        self.client.stream.side_effect = truncated
+        inference.ask("hello", Mock(), conversation_id=cid)
+        self.client.stream.side_effect = None
+        self.client.stream.return_value = "stop"
+        inference.ask("hello", Mock(), conversation_id=cid)
+        with storage.conversation(cid) as (_, turns):
+            self.assertEqual(list(turns), [])
+
+    def test_disabled_history_rejects_explicit_conversation(self):
+        self.config["history"]["enabled"] = False
+        with (
+            patch.object(storage, "conversation") as lookup,
+            self.assertRaisesRegex(ValueError, "disabled"),
+        ):
+            inference.ask("hello", Mock(), conversation_id=1)
+        lookup.assert_not_called()
+        self.client.stream.assert_not_called()
 
     def test_overflow_rejected_before_generation(self):
         self.client.input_tokens.return_value = 3073
@@ -143,7 +198,8 @@ class ClientTests(unittest.TestCase):
             + b"data: [DONE]\n\n"
         )
         events = []
-        self.client.stream(b"{}", lambda raw, text: events.append((raw, text)))
+        reason = self.client.stream(b"{}", lambda raw, text: events.append((raw, text)))
+        self.assertEqual(reason, "stop")
         self.assertEqual([raw for raw, _ in events], chunks)
         self.assertEqual("".join(text for _, text in events), " Xin chào\n")
         self.assertEqual(self.connection.request.call_args.args[:2], ("POST", CHAT))

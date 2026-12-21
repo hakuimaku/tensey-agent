@@ -67,11 +67,11 @@ class Client:
             raise RuntimeError("Invalid input token count")
         return count
 
-    def stream(self, body: bytes, emit: Callable[[bytes, str], None]) -> None:
+    def stream(self, body: bytes, emit: Callable[[bytes, str], None]) -> str:
         with self._request(CHAT, body) as response:
             if response.headers.get_content_type() != "text/event-stream":
                 raise RuntimeError("Expected a chat event stream")
-            finished = False
+            finish_reason = None
             for line in response:
                 if not line.strip() or line.startswith(b":"):
                     continue
@@ -79,20 +79,24 @@ class Client:
                     raise RuntimeError("Invalid backend event")
                 raw = line[5:].strip()
                 if raw == b"[DONE]":
-                    if not finished:
+                    if not finish_reason:
                         raise RuntimeError("Stream ended without a finish reason")
-                    return
+                    return finish_reason
                 chunk = json.loads(raw)
                 if not isinstance(chunk, dict):
                     raise http.client.HTTPException("Invalid chat chunk")
                 if "error" in chunk:
                     raise RuntimeError(f"Backend error: {chunk['error']}")
                 choices = chunk.get("choices")
-                if choices == [] and finished and isinstance(chunk.get("usage"), dict):
+                if (
+                    choices == []
+                    and finish_reason
+                    and isinstance(chunk.get("usage"), dict)
+                ):
                     emit(raw, "")
                     continue
                 if (
-                    finished
+                    finish_reason
                     or not isinstance(choices, list)
                     or len(choices) != 1
                     or not isinstance(choices[0], dict)
@@ -105,9 +109,11 @@ class Client:
                 content = delta.get("content")
                 if content is not None and not isinstance(content, str):
                     raise RuntimeError("Invalid text content")
-                reason = choice.get("finish_reason")
-                if reason is not None and reason not in ("stop", "length"):
-                    raise RuntimeError(f"Unexpected finish reason: {reason}")
-                finished = reason is not None
+                finish_reason = choice.get("finish_reason")
+                if finish_reason is not None and finish_reason not in (
+                    "stop",
+                    "length",
+                ):
+                    raise RuntimeError(f"Unexpected finish reason: {finish_reason}")
                 emit(raw, content or "")
             raise RuntimeError("Incomplete chat stream")
