@@ -25,11 +25,29 @@ needed and leaves it running for the next request. Run `tensey-agent stop`
 to release it. A busy slot, concurrent operation or mismatched runtime fails
 immediately. Use Ctrl+C to cancel a request.
 
-Text mode streams `delta.content` as UTF-8 without adding a newline. JSONL
-mode writes one original backend JSON chunk per line, including any separate
-reasoning and usage fields. SSE framing and the `[DONE]` marker are omitted.
-Errors go to stderr. Check the exit code before treating partial output as
-complete.
+Text mode writes only the answer as UTF-8 without adding a newline. Errors
+go to stderr. Use `ask --jsonl` for separate content and reasoning deltas,
+token counts, history status and a final `done`, `error` or `cancelled` event.
+
+## Integration
+
+Use `--json` on runtime, conversation and memory commands. Configuration
+commands always return JSON. See [Integration protocol v1](PROTOCOL.md) for
+the complete event, response, error and configuration contracts.
+
+```sh
+tensey-agent status --json
+tensey-agent conversation list --json
+tensey-agent memory list --json
+tensey-agent config get
+tensey-agent config schema
+tensey-agent config validate --stdin < changes.json
+tensey-agent config set --stdin < changes.json
+```
+
+Use the revision from `config get` and a nested `changes` object in
+`changes.json`. Saving a change rewrites the TOML overrides without comments
+or custom formatting. The runtime stays running until explicitly restarted.
 
 ## Conversations and memory
 

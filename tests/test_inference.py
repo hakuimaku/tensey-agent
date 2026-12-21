@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from tensey_agent import inference, runtime, storage
-from tensey_agent.client import CHAT, Client
+from tensey_agent.client import CHAT, BackendError, Client
 from tensey_agent.config import load_config
 
 
@@ -31,6 +31,7 @@ class InferenceTests(unittest.TestCase):
         self.client = self.enterContext(patch.object(inference, "Client")).return_value
         self.client.slot.return_value = (False, 4096)
         self.client.input_tokens.return_value = 3072
+        self.client.stream.return_value = ("stop", None)
 
     def test_exact_fit_uses_identical_payload_with_all_sampling_and_prompt(self):
         self.config["prompt"]["system"] = "Ngắn gọn."
@@ -57,14 +58,16 @@ class InferenceTests(unittest.TestCase):
         prompt = "  Hello\n"
 
         def stream(body, emit):
-            emit(b'{"reasoning_content":"trace"}', "")
-            emit(b"{}", " Xin")
-            emit(b"{}", " chào\n")
-            return "stop"
+            emit("reasoning", "trace")
+            emit("content", " Xin")
+            emit("content", " chào\n")
+            return "stop", None
 
         self.client.stream.side_effect = stream
-        inference.ask(prompt, Mock(), conversation_id=cid)
-        inference.ask(prompt, Mock())
+        self.assertTrue(
+            inference.ask(prompt, Mock(), conversation_id=cid)["history_saved"]
+        )
+        self.assertFalse(inference.ask(prompt, Mock())["history_saved"])
         self.assertEqual(len(storage.conversations()), 1)
         with storage.conversation(cid) as (_, turns):
             self.assertEqual(list(turns), [(prompt, " Xin chào\n")])
@@ -74,7 +77,7 @@ class InferenceTests(unittest.TestCase):
         for error in (KeyboardInterrupt, RuntimeError, BrokenPipeError):
 
             def fail(body, emit, failure=error):
-                emit(b"{}", "partial")
+                emit("content", "partial")
                 raise failure
 
             self.client.stream.side_effect = fail
@@ -82,13 +85,13 @@ class InferenceTests(unittest.TestCase):
                 inference.ask("hello", Mock(), conversation_id=cid)
 
         def truncated(body, emit):
-            emit(b"{}", "partial")
-            return "length"
+            emit("content", "partial")
+            return "length", None
 
         self.client.stream.side_effect = truncated
         inference.ask("hello", Mock(), conversation_id=cid)
         self.client.stream.side_effect = None
-        self.client.stream.return_value = "stop"
+        self.client.stream.return_value = ("stop", None)
         inference.ask("hello", Mock(), conversation_id=cid)
         with storage.conversation(cid) as (_, turns):
             self.assertEqual(list(turns), [])
@@ -158,7 +161,7 @@ class InferenceTests(unittest.TestCase):
 
         def produce(body, emit):
             for _ in range(100):
-                emit(b"{}", "a")
+                emit("content", "a")
                 time.sleep(0.01)
 
         self.client.stream.side_effect = produce
@@ -184,7 +187,7 @@ class ClientTests(unittest.TestCase):
         response.headers["Content-Type"] = "text/event-stream"
         self.connection.getresponse.return_value = response
 
-    def test_preserve_backend_chunks_and_content(self):
+    def test_normalize_backend_chunks_and_preserve_content(self):
         chunks = [
             b'{"choices":[{"delta":{"role":"assistant","content":null}}]}',
             b'{"choices":[{"delta":{"reasoning_content":"trace"}}]}',
@@ -198,10 +201,14 @@ class ClientTests(unittest.TestCase):
             + b"data: [DONE]\n\n"
         )
         events = []
-        reason = self.client.stream(b"{}", lambda raw, text: events.append((raw, text)))
+        reason, usage = self.client.stream(
+            b"{}", lambda channel, text: events.append((channel, text))
+        )
         self.assertEqual(reason, "stop")
-        self.assertEqual([raw for raw, _ in events], chunks)
-        self.assertEqual("".join(text for _, text in events), " Xin chào\n")
+        self.assertEqual(
+            usage, {"input_tokens": 17, "output_tokens": None, "total_tokens": None}
+        )
+        self.assertEqual(events, [("reasoning", "trace"), ("content", " Xin chào\n")])
         self.assertEqual(self.connection.request.call_args.args[:2], ("POST", CHAT))
 
     def test_backend_error_and_incomplete_stream(self):
@@ -227,6 +234,11 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(
             self.connection.request.call_args.args[1], CHAT + "/input_tokens"
         )
+
+    def test_broken_backend_pipe_is_a_backend_failure(self):
+        self.connection.request.side_effect = BrokenPipeError
+        with self.assertRaises(BackendError):
+            self.client.stream(b"{}", Mock())
 
     def test_no_data_sent_to_foreign_listener(self):
         self.owned.return_value = False

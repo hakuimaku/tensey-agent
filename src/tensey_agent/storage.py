@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 
 from .config import xdg_paths
+from .protocol import NotFound
 
 _HISTORY = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -60,7 +61,7 @@ def conversation(conversation_id: int, *, newest_first: bool = False):
             "SELECT name FROM conversations WHERE id = ?", (conversation_id,)
         ).fetchone()
         if row is None:
-            raise ValueError(f"Unknown conversation {conversation_id}")
+            raise NotFound(f"Unknown conversation {conversation_id}")
         order = "DESC" if newest_first else "ASC"
         turns = db.execute(
             f"SELECT prompt, response FROM turns WHERE conversation_id = ? ORDER BY id {order}",
@@ -76,7 +77,7 @@ def rename_conversation(conversation_id: int, name: str) -> None:
         if not db.execute(
             "UPDATE conversations SET name = ? WHERE id = ?", (name, conversation_id)
         ).rowcount:
-            raise ValueError(f"Unknown conversation {conversation_id}")
+            raise NotFound(f"Unknown conversation {conversation_id}")
 
 
 def delete_conversation(conversation_id: int) -> None:
@@ -84,7 +85,7 @@ def delete_conversation(conversation_id: int) -> None:
         if not db.execute(
             "DELETE FROM conversations WHERE id = ?", (conversation_id,)
         ).rowcount:
-            raise ValueError(f"Unknown conversation {conversation_id}")
+            raise NotFound(f"Unknown conversation {conversation_id}")
 
 
 def save_turn(conversation_id: int, prompt: str, response: str) -> None:
@@ -121,10 +122,10 @@ def edit_memory(memory_id: int, content: str) -> None:
         if not db.execute(
             "UPDATE memories SET content = ? WHERE id = ?", (content, memory_id)
         ).rowcount:
-            raise ValueError(f"Unknown memory {memory_id}")
+            raise NotFound(f"Unknown memory {memory_id}")
 
 
 def delete_memory(memory_id: int) -> None:
     with _database("memory.sqlite3", _MEMORY) as db:
         if not db.execute("DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount:
-            raise ValueError(f"Unknown memory {memory_id}")
+            raise NotFound(f"Unknown memory {memory_id}")

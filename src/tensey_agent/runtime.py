@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .config import load_config, xdg_paths
+from .protocol import AgentError, RuntimeSetupError
 
 COMMANDS = ("doctor", "start", "stop", "restart", "status")
 UNIT = "tensey-agent.service"
@@ -46,19 +47,21 @@ def _settings(config: dict) -> dict:
     model = Path(config["model"]["path"]).resolve()
     binary = Path(config["runtime"]["server_bin"]).resolve()
     if not model.is_file():
-        raise ValueError(f"Missing or truncated GGUF: {model}")
+        raise RuntimeSetupError(f"Missing or truncated GGUF: {model}")
     with model.open("rb") as stream:
         header = stream.read(25)
         if len(header) <= 24:
-            raise ValueError(f"Truncated GGUF: {model}")
+            raise RuntimeSetupError(f"Truncated GGUF: {model}")
         magic, version, tensors, metadata = struct.unpack_from("<4sIQQ", header)
     if magic != b"GGUF" or version not in (2, 3) or not tensors or not metadata:
-        raise ValueError(f"Invalid GGUF header: {model}")
+        raise RuntimeSetupError(f"Invalid GGUF header: {model}")
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise ValueError(f"Missing or non-executable server: {binary}")
+        raise RuntimeSetupError(f"Missing or non-executable server: {binary}")
     with binary.open("rb") as stream:
         if stream.read(4) != b"\x7fELF":
-            raise ValueError(f"Expected a native llama-server executable: {binary}")
+            raise RuntimeSetupError(
+                f"Expected a native llama-server executable: {binary}"
+            )
     return {
         "model": str(model),
         "runtime": {**config["runtime"], "server_bin": str(binary)},
@@ -292,7 +295,9 @@ def _service() -> Service | None:
 def _ready_pid(service: Service, settings: dict) -> int:
     pid = service.pid
     if service.settings != settings:
-        raise RuntimeError("Runtime settings or files changed; restart required")
+        raise AgentError(
+            "restart_required", "Runtime settings or files changed; restart required"
+        )
     children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
     port = settings["runtime"]["port"]
     if len(children) == 1:
@@ -308,18 +313,22 @@ def _ready_pid(service: Service, settings: dict) -> int:
     raise RuntimeError("Managed llama-server is unhealthy; restart required")
 
 
-def _status(service: Service, settings: dict) -> str:
+def _status(service: Service, settings: dict) -> dict:
     pid = _ready_pid(service, settings)
-    return (
-        f"ready: {settings['model']} (PID {pid}, {HOST}:{settings['runtime']['port']})"
-    )
+    return {
+        "state": "ready",
+        "pid": pid,
+        "model_path": settings["model"],
+        "host": HOST,
+        "port": settings["runtime"]["port"],
+    }
 
 
 def _stop() -> None:
     _run(["systemctl", "--user", "stop", UNIT], timeout=8)
 
 
-def _launch(settings: dict, limit: int) -> str:
+def _launch(settings: dict, limit: int) -> dict:
     token = uuid.uuid4().hex
     timeout = settings["runtime"]["startup_timeout"]
     # Type=notify keeps systemd-run waiting until the owned socket passes /health.
@@ -360,16 +369,16 @@ def _launch(settings: dict, limit: int) -> str:
         ) from error
 
 
-def _manage(action: str) -> str:
+def _manage(action: str) -> dict:
     if action not in COMMANDS:
         raise ValueError(f"Unknown runtime action: {action}")
     service = _service()
     if action == "stop":
         if service:
             _stop()
-        return "stopped"
+        return {"state": "stopped"}
     if action == "status" and not service:
-        return "stopped"
+        return {"state": "stopped"}
     settings = _settings(load_config())
     if service and action in ("start", "status"):
         return _status(service, settings)
@@ -399,11 +408,14 @@ def _manage(action: str) -> str:
     if not service:
         _check_port(runtime["port"])
     if action == "doctor":
-        state = _status(service, settings) if service else "stopped"
-        return (
-            f"OK: {binary}, {settings['model']}, {available} MiB available, "
-            f"CPU {temp:.1f} °C, {state}"
-        )
+        state = _status(service, settings) if service else {"state": "stopped"}
+        return {
+            **state,
+            "server_bin": binary,
+            "model_path": settings["model"],
+            "available_ram_mb": available,
+            "cpu_temperature_c": temp,
+        }
     return _launch(
         settings, (available - settings["safety"]["min_available_ram_mb"]) * MIB
     )
@@ -425,11 +437,13 @@ def _locked():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise RuntimeError("Another runtime operation is in progress") from error
+            raise AgentError(
+                "busy", "Another runtime operation is in progress"
+            ) from error
         yield
 
 
-def manage(action: str) -> str:
+def manage(action: str) -> dict:
     with _locked():
         return _manage(action)
 

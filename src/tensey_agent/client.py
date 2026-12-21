@@ -6,8 +6,28 @@ from collections.abc import Callable
 from contextlib import contextmanager
 
 from . import runtime
+from .protocol import AgentError
 
 CHAT = "/v1/chat/completions"
+
+
+class BackendError(AgentError):
+    def __init__(self, message: str):
+        super().__init__("backend_error", message)
+
+
+def _usage(data: dict) -> dict:
+    result = {}
+    for source, key in (
+        ("prompt_tokens", "input_tokens"),
+        ("completion_tokens", "output_tokens"),
+        ("total_tokens", "total_tokens"),
+    ):
+        value = data.get(source)
+        if value is not None and (type(value) is not int or value < 0):
+            raise BackendError("Invalid token usage")
+        result[key] = value
+    return result
 
 
 class Client:
@@ -35,12 +55,17 @@ class Client:
             with connection.getresponse() as response:
                 if response.status != 200:
                     detail = response.read(4096).decode("utf-8", errors="replace")
-                    raise RuntimeError(
+                    raise BackendError(
                         f"{path} returned HTTP {response.status}: {detail}"
                     )
                 yield response
-        except http.client.HTTPException as error:
-            raise RuntimeError(f"Backend HTTP failure: {error}") from error
+        except (
+            http.client.HTTPException,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            ConnectionError,
+        ) as error:
+            raise BackendError(f"Backend HTTP failure: {error}") from error
         finally:
             connection.close()
 
@@ -52,11 +77,11 @@ class Client:
             or len(slots) != 1
             or not isinstance(slots[0], dict)
         ):
-            raise RuntimeError("Expected one server slot")
+            raise BackendError("Expected one server slot")
         busy = slots[0].get("is_processing")
         size = slots[0].get("n_ctx")
         if type(busy) is not bool or type(size) is not int or size < 1:
-            raise RuntimeError("Invalid slot state")
+            raise BackendError("Invalid slot state")
         return busy, size
 
     def input_tokens(self, body: bytes) -> int:
@@ -64,36 +89,42 @@ class Client:
             data = json.load(response)
         count = data.get("input_tokens") if isinstance(data, dict) else None
         if type(count) is not int or count <= 0:
-            raise RuntimeError("Invalid input token count")
+            raise BackendError("Invalid input token count")
         return count
 
-    def stream(self, body: bytes, emit: Callable[[bytes, str], None]) -> str:
+    def stream(
+        self, body: bytes, emit: Callable[[str, str], None]
+    ) -> tuple[str, dict | None]:
         with self._request(CHAT, body) as response:
             if response.headers.get_content_type() != "text/event-stream":
-                raise RuntimeError("Expected a chat event stream")
+                raise BackendError("Expected a chat event stream")
             finish_reason = None
+            usage = None
             for line in response:
                 if not line.strip() or line.startswith(b":"):
                     continue
                 if not line.startswith(b"data:"):
-                    raise RuntimeError("Invalid backend event")
+                    raise BackendError("Invalid backend event")
                 raw = line[5:].strip()
                 if raw == b"[DONE]":
                     if not finish_reason:
-                        raise RuntimeError("Stream ended without a finish reason")
-                    return finish_reason
+                        raise BackendError("Stream ended without a finish reason")
+                    return finish_reason, usage
                 chunk = json.loads(raw)
                 if not isinstance(chunk, dict):
                     raise http.client.HTTPException("Invalid chat chunk")
                 if "error" in chunk:
-                    raise RuntimeError(f"Backend error: {chunk['error']}")
+                    raise BackendError(f"Backend error: {chunk['error']}")
+                if chunk.get("usage") is not None:
+                    if not isinstance(chunk["usage"], dict):
+                        raise http.client.HTTPException("Invalid token usage")
+                    usage = _usage(chunk["usage"])
                 choices = chunk.get("choices")
                 if (
                     choices == []
                     and finish_reason
                     and isinstance(chunk.get("usage"), dict)
                 ):
-                    emit(raw, "")
                     continue
                 if (
                     finish_reason
@@ -101,19 +132,24 @@ class Client:
                     or len(choices) != 1
                     or not isinstance(choices[0], dict)
                 ):
-                    raise RuntimeError("Unexpected chat choices")
+                    raise BackendError("Unexpected chat choices")
                 choice = choices[0]
                 delta = choice.get("delta")
                 if not isinstance(delta, dict):
                     raise http.client.HTTPException("Invalid chat delta")
-                content = delta.get("content")
-                if content is not None and not isinstance(content, str):
-                    raise RuntimeError("Invalid text content")
                 finish_reason = choice.get("finish_reason")
                 if finish_reason is not None and finish_reason not in (
                     "stop",
                     "length",
                 ):
-                    raise RuntimeError(f"Unexpected finish reason: {finish_reason}")
-                emit(raw, content or "")
-            raise RuntimeError("Incomplete chat stream")
+                    raise BackendError(f"Unexpected finish reason: {finish_reason}")
+                for field, channel in (
+                    ("reasoning_content", "reasoning"),
+                    ("content", "content"),
+                ):
+                    text = delta.get(field)
+                    if text is not None and not isinstance(text, str):
+                        raise BackendError(f"Invalid {channel} delta")
+                    if text:
+                        emit(channel, text)
+            raise BackendError("Incomplete chat stream")
