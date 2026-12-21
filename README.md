@@ -27,8 +27,9 @@ Relative paths start at `$XDG_DATA_HOME/tensey-agent`
 (default `~/.local/share/tensey-agent`). Place the native Linux executable and
 its matching shared libraries in `bin/` and the GGUF file in `models/`.
 The defaults are `bin/llama-server` and `models/gemma-4-E2B-it-Q4_K_M.gguf`.
-Nothing is downloaded automatically. `--check-config` validates TOML settings
-without starting a service or checking local files.
+Nothing is downloaded automatically. `--check-config` checks TOML syntax,
+keys, types, paths and basic numeric ranges. It does not create directories,
+check file availability, download models or run inference.
 
 ## Runtime
 
