@@ -1,15 +1,22 @@
 import argparse
-import os
+import json
 import signal
 import sqlite3
 import subprocess
 import sys
 from importlib.metadata import version
 
-from . import storage
-from .config import load_config
+from . import config, protocol, storage
 from .inference import ask
 from .runtime import COMMANDS, manage
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, **kwargs):
+        super().__init__(allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        raise ValueError(message)
 
 
 def _cancel(signum, frame):
@@ -19,15 +26,19 @@ def _cancel(signum, frame):
 def _ask(args: argparse.Namespace) -> None:
     signal.signal(signal.SIGTERM, _cancel)
     signal.signal(signal.SIGHUP, _cancel)
+    if args.jsonl:
+        protocol.send(event="start", conversation_id=args.conversation)
     prompt = sys.stdin.buffer.read().decode() if args.stdin else args.prompt
 
-    def emit(raw: bytes, content: str) -> None:
-        data = raw + b"\n" if args.jsonl else content.encode()
-        # A blocked pipe must not leave buffered data to flush after cancellation.
-        while data:
-            data = data[os.write(sys.stdout.fileno(), data) :]
+    def emit(channel: str, text: str) -> None:
+        if args.jsonl:
+            protocol.send(event="delta", channel=channel, text=text)
+        elif channel == "content":
+            protocol.write(text.encode())
 
-    ask(prompt, emit, conversation_id=args.conversation)
+    result = ask(prompt, emit, conversation_id=args.conversation)
+    if args.jsonl:
+        protocol.send(event="done", **result)
 
 
 def _identifier(text: str) -> int:
@@ -37,37 +48,100 @@ def _identifier(text: str) -> int:
     return value
 
 
-def _records(args: argparse.Namespace) -> None:
-    if args.action == "list":
-        rows = (
-            storage.conversations()
-            if args.command == "conversation"
-            else storage.memories()
-        )
-        for key, value in rows:
-            print(f"{key}\t{value}")
-    elif args.command == "conversation":
+def _records(args: argparse.Namespace) -> dict:
+    if args.command == "conversation":
+        if args.action == "list":
+            return {
+                "conversations": [
+                    {"id": key, "name": name} for key, name in storage.conversations()
+                ]
+            }
         if args.action == "create":
-            print(storage.create_conversation())
-        elif args.action == "show":
+            return {"id": storage.create_conversation()}
+        if args.action == "show":
             with storage.conversation(args.id) as (name, turns):
-                print(f"{args.id}\t{name}")
-                for prompt, answer in turns:
-                    print(f"user\t{prompt}\nassistant\t{answer}")
-        elif args.action == "rename":
+                return {
+                    "id": args.id,
+                    "name": name,
+                    "turns": [
+                        {"user": prompt, "assistant": answer}
+                        for prompt, answer in turns
+                    ],
+                }
+        if args.action == "rename":
             storage.rename_conversation(args.id, args.name)
-        elif args.action == "delete":
-            storage.delete_conversation(args.id)
-    elif args.action == "add":
-        print(storage.add_memory(args.content))
-    elif args.action == "edit":
-        storage.edit_memory(args.id, args.content)
-    elif args.action == "delete":
+            return {"id": args.id, "name": args.name}
+        if args.action != "delete":
+            raise ValueError("Unknown conversation action")
+        storage.delete_conversation(args.id)
+    else:
+        if args.action == "list":
+            return {
+                "memories": [
+                    {"id": key, "content": note} for key, note in storage.memories()
+                ]
+            }
+        if args.action == "add":
+            return {"id": storage.add_memory(args.content)}
+        if args.action == "edit":
+            storage.edit_memory(args.id, args.content)
+            return {"id": args.id, "content": args.content}
+        if args.action != "delete":
+            raise ValueError("Unknown memory action")
         storage.delete_memory(args.id)
+    return {"id": args.id, "deleted": True}
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
+def _print_result(args: argparse.Namespace, data: dict) -> None:
+    if args.command in COMMANDS:
+        state = data["state"]
+        if state == "ready":
+            state = f"ready: {data['model_path']} (PID {data['pid']}, {data['host']}:{data['port']})"
+        if args.command == "doctor":
+            print(
+                f"OK: {data['server_bin']}, {data['model_path']}, {data['available_ram_mb']} MiB available, "
+                f"CPU {data['cpu_temperature_c']:.1f} °C, {state}"
+            )
+        else:
+            print(state)
+    elif args.check_config:
+        print("Configuration is valid.")
+    elif args.action in ("create", "add"):
+        print(data["id"])
+    elif args.action == "list":
+        for row in data.get("conversations", data.get("memories", [])):
+            print(f"{row['id']}\t{row.get('name', row.get('content'))}")
+    elif args.action == "show":
+        print(f"{data['id']}\t{data['name']}")
+        for turn in data["turns"]:
+            print(f"user\t{turn['user']}\nassistant\t{turn['assistant']}")
+
+
+def _unique(pairs: list) -> dict:
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise config.ConfigError(f"Duplicate JSON key: {key}")
+        data[key] = value
+    return data
+
+
+def _config(action: str) -> dict:
+    if action == "schema":
+        return {"fields": config.SCHEMA}
+    if action == "get":
+        return config.get_config()
+    try:
+        request = json.loads(
+            sys.stdin.buffer.read().decode(), object_pairs_hook=_unique
+        )
+    except (ValueError, RecursionError) as error:
+        raise config.ConfigError(f"Invalid JSON: {error}") from error
+    return config.update_config(request, write=action == "set")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = Parser(
         prog="tensey-agent", description="Manage and query one local llama-server."
     )
     parser.add_argument(
@@ -77,6 +151,11 @@ def main() -> None:
         "--check-config",
         action="store_true",
         help="validate the effective configuration",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="write a v1 JSON result for a management command",
     )
     commands = parser.add_subparsers(dest="command")
     for name in COMMANDS:
@@ -96,7 +175,7 @@ def main() -> None:
     query.add_argument(
         "--jsonl",
         action="store_true",
-        help="write each backend JSON chunk on its own line",
+        help="stream versioned integration events",
     )
     conversations = commands.add_parser(
         "conversation", help="manage saved conversations"
@@ -116,32 +195,98 @@ def main() -> None:
     for group in (conversations, memories):
         group.add_parser("list")
         group.add_parser("delete").add_argument("id", type=_identifier)
-    args = parser.parse_args()
-    if args.check_config and args.command:
-        parser.error("--check-config cannot be combined with a command")
+    settings = commands.add_parser(
+        "config", help="read or update settings as JSON"
+    ).add_subparsers(dest="action", required=True)
+    settings.add_parser("get")
+    settings.add_parser("schema")
+    for action in ("validate", "set"):
+        settings.add_parser(action).add_argument(
+            "--stdin", required=True, action="store_true"
+        )
+    return parser
+
+
+def _code(error: Exception) -> str:
+    if isinstance(error, protocol.AgentError):
+        return error.code
+    for kind, code in (
+        (config.RevisionConflict, "revision_conflict"),
+        (config.ConfigError, "invalid_config"),
+        (protocol.NotFound, "not_found"),
+        (protocol.RuntimeSetupError, "runtime_error"),
+        (protocol.ContextOverflow, "context_overflow"),
+        (ValueError, "invalid_request"),
+        ((TimeoutError, subprocess.TimeoutExpired), "timeout"),
+        (sqlite3.Error, "storage_error"),
+        (OSError, "io_error"),
+        (RuntimeError, "runtime_error"),
+    ):
+        if isinstance(error, kind):
+            return code
+    return "internal_error"
+
+
+def _main() -> int:
+    argv = sys.argv[1:]
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    stream = "--jsonl" in options and options[:1] == ["ask"]
+    machine = "--json" in options or options[:1] == ["config"]
+    if "--json" in options:
+        argv.remove("--json")
+        argv.insert(0, "--json")
     try:
+        parser = _parser()
+        args = parser.parse_args(argv)
+        machine = args.json or args.command == "config"
+        stream = args.command == "ask" and args.jsonl
+        if args.check_config and args.command:
+            parser.error("--check-config cannot be combined with a command")
         if args.command == "ask":
+            if args.json:
+                parser.error("Use ask --jsonl for streamed responses")
             _ask(args)
+            return 0
+        if args.command == "config":
+            result = _config(args.action)
         elif args.command in ("conversation", "memory"):
-            _records(args)
+            result = _records(args)
         elif args.command:
-            print(manage(args.command))
+            result = manage(args.command)
         elif args.check_config:
-            load_config()
-            print("Configuration is valid.")
+            config.load_config()
+            result = {"valid": True}
+        elif args.json:
+            parser.error("A command is required")
         else:
             parser.print_help()
+            return 0
+        if machine:
+            protocol.send(ok=True, data=result)
+        else:
+            _print_result(args, result)
+        return 0
     except KeyboardInterrupt:
-        parser.exit(130, "Cancelled\n")
-    except BrokenPipeError:
-        parser.exit(141)
+        return protocol.failure(
+            "cancelled", "Cancelled", stream=stream, machine=machine
+        )
     except (
-        OSError,
         ValueError,
         RuntimeError,
-        sqlite3.Error,
+        OSError,
         subprocess.TimeoutExpired,
+        sqlite3.Error,
+        ArithmeticError,
+        LookupError,
+        TypeError,
     ) as error:
-        if args.check_config:
-            parser.error(str(error))
-        parser.exit(1, f"{parser.prog}: {error}\n")
+        return protocol.failure(
+            _code(error), str(error), stream=stream, machine=machine
+        )
+
+
+def main() -> None:
+    try:
+        raise SystemExit(_main())
+    except protocol.OutputClosed:
+        raise SystemExit(141) from None

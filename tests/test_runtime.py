@@ -202,5 +202,5 @@ class RuntimeTests(unittest.TestCase):
             patch.object(runtime, "load_config", side_effect=ValueError),
             patch.object(runtime, "_stop") as stop,
         ):
-            self.assertEqual(runtime.manage("stop"), "stopped")
+            self.assertEqual(runtime.manage("stop"), {"state": "stopped"})
             stop.assert_called_once()

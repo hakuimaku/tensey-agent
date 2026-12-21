@@ -1,0 +1,147 @@
+# Integration protocol v1
+
+Run one `tensey-agent` process per operation. Pass arguments directly and read
+UTF-8 from stdout. Use `--stdin` and close stdin after the prompt or JSON
+object. Check `version` and the process exit status. Help and version flags
+are for interactive use.
+
+## Command responses
+
+Runtime, conversation and memory commands accept `--json` before or after
+the command. All `config` commands use JSON by default. Each invocation
+returns one object on one line. For example, `tensey-agent status --json`
+can return either of the following on separate invocations.
+
+```json
+{"version":1,"ok":true,"data":{"state":"stopped"}}
+```
+
+```json
+{"version":1,"ok":false,"error":{"code":"busy","message":"Another runtime operation is in progress","exit_code":5}}
+```
+
+Use `error.code` for decisions. The message is for display and can change.
+
+| Command with `--json` | Successful `data` |
+| --- | --- |
+| `status`, `start`, `restart`, `stop` | `{"state":"stopped"}` or `{"state":"ready","pid":123,"model_path":"/models/chat.gguf","host":"127.0.0.1","port":8090}` |
+| `doctor` | Same state fields plus `model_path`, `server_bin`, `available_ram_mb` (MiB) and `cpu_temperature_c` |
+| `--check-config` | `{"valid":true}` |
+| `conversation create`, `memory add TEXT` | `{"id":1}` |
+| `conversation list` | `{"conversations":[{"id":1,"name":"Untitled"}]}` |
+| `conversation show ID` | `{"id":1,"name":"Untitled","turns":[{"user":"Hello","assistant":"Hi"}]}` |
+| `conversation rename ID NAME` | `{"id":1,"name":"Linux"}` |
+| `memory list` | `{"memories":[{"id":1,"content":"I use Linux"}]}` |
+| `memory edit ID TEXT` | `{"id":1,"content":"I use Linux"}` |
+| `conversation delete ID`, `memory delete ID` | `{"id":1,"deleted":true}` |
+
+IDs are positive integers. Lists show newest records first. Turns are in
+chronological order. Empty lists and conversations have empty arrays.
+
+## Streaming
+
+Run `tensey-agent ask --jsonl [--conversation ID]` with a prompt argument
+or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
+
+```jsonl
+{"version":1,"event":"start","conversation_id":1}
+{"version":1,"event":"delta","channel":"reasoning","text":"Checking the sum."}
+{"version":1,"event":"delta","channel":"content","text":"4\n"}
+{"version":1,"event":"done","finish_reason":"stop","usage":{"input_tokens":23,"output_tokens":8,"total_tokens":31},"history_saved":true}
+```
+
+- `start` confirms argument parsing, before stdin or runtime checks.
+  `conversation_id` is null for a standalone prompt. Invalid CLI arguments
+  can produce a single `error` without `start`.
+- Append zero or more `delta.text` values verbatim to separate `content`
+  and `reasoning` buffers. Reasoning appears only when the model and
+  template supply it separately.
+- Exactly one terminal event completes a stream. Treat EOF without one as
+  interrupted. On `done`, `stop` means normal completion and `length` means
+  the output hit a limit. Usage or individual counts can be null when
+  unavailable. Only `history_saved: true` confirms a committed turn.
+- Send SIGINT, SIGTERM or SIGHUP to the CLI to cancel. Keep reading stdout
+  until exit. Discard partial responses on `cancelled` or `error`.
+
+Examples of alternative terminal events follow.
+
+```json
+{"version":1,"event":"cancelled","error":{"code":"cancelled","message":"Cancelled","exit_code":130},"history_saved":false}
+```
+
+```json
+{"version":1,"event":"error","error":{"code":"invalid_request","message":"Prompt must not be empty","exit_code":2},"history_saved":false}
+```
+
+## Configuration
+
+Use `tensey-agent config schema` to enumerate `data.fields[section][key]`.
+Each field provides `type` (string, boolean, integer or number), `default`,
+`description` and `restart_required`. Apply `enum`, inclusive `minimum` and
+`maximum`, and strict `exclusive_minimum` when present. Numbers must be
+finite. Integer literals must fit signed 64 bits. The formats `gguf-path`
+and `executable-path` require nonblank paths. The former requires a
+case-insensitive `.gguf` suffix. Only `prompt.system` allows NUL.
+
+Read `tensey-agent config get` before editing. Its `data` contains an opaque
+string `revision`, all current `values` grouped by section and
+`resolved_paths` keyed by `model.path` and `runtime.server_bin`. Edit the
+original paths in `values` to preserve relative paths. The revision tracks
+the exact bytes of the user TOML file, including comments.
+
+Send the same JSON object to `config validate --stdin` for a preview and
+`config set --stdin` to save. Copy the revision exactly from `get`. For
+example, when the file is absent, the revision is `"missing"`.
+
+```json
+{"revision":"missing","changes":{"runtime":{"threads":4},"inference":{"temperature":0.3},"prompt":{"system":"Reply briefly."}}}
+```
+
+Provide at least one setting. Omitted fields retain their values. Duplicate
+keys, unknown fields, nulls and invalid values fail the entire request.
+Validation checks configuration rules. Run `doctor --json` to check files
+and available resources.
+
+Both commands return the `get` fields with the proposed values and three
+additional fields. `validate` keeps the original revision and writes nothing.
+Use the returned `set` revision for subsequent edits.
+
+| Field | Meaning |
+| --- | --- |
+| `changed` | Array of dotted keys whose values changed |
+| `restart_fields` | Array of changed startup settings after path expansion |
+| `restart_required` | True if this update changes any startup setting |
+
+Model, runtime and safety settings apply at startup. Inference, prompt,
+history and memory settings apply to the next request. Saving never starts
+or restarts a service. Use `status --json` to check the actual running
+instance. A settings mismatch returns `restart_required`. Explicitly run
+`restart --json` to apply startup changes to a running instance.
+
+A no-op leaves the file untouched. Saving changes rewrites only explicit
+overrides as normalized TOML, dropping comments and formatting. Writers
+lock the configuration directory, recheck the revision and atomically
+replace the file with mode 0600. Symlink replacement is refused. On
+`revision_conflict`, read again and reconcile edits before retrying. Use
+this API for all concurrent writers. An editor ignoring the lock can still
+race the final replacement.
+
+## Exit status
+
+| Exit | Code | Meaning |
+| --- | --- | --- |
+| 0 | Success | Command succeeded or stream ended with `done` |
+| 1 | `internal_error` | Internal processing failure |
+| 2 | `invalid_request`, `invalid_config` | Invalid arguments, prompt, settings or config payload |
+| 3 | `not_found` | Unknown conversation or memory ID |
+| 4 | `revision_conflict` | Stale configuration revision |
+| 5 | `busy` | Runtime operation or slot already in use |
+| 6 | `restart_required` | Running instance differs from requested settings or artifacts |
+| 7 | `runtime_error` | Runtime setup, resource, ownership or health failure |
+| 8 | `backend_error` | Backend connection or response failure |
+| 9 | `timeout` | Request deadline or operation timeout |
+| 10 | `context_overflow` | Required input and output budget exceed context |
+| 11 | `storage_error` | SQLite failure |
+| 12 | `io_error` | Local I/O failure |
+| 130 | `cancelled` | Interrupted request |
+| 141 | Closed pipe | Reader closed stdout, so no terminal event can be delivered |

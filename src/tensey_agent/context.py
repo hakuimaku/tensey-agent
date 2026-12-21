@@ -6,6 +6,7 @@ import unicodedata
 from collections.abc import Callable
 
 from . import storage
+from .protocol import ContextOverflow
 
 _COMMON = frozenset(
     re.findall(
@@ -73,7 +74,7 @@ def build_request(
 
     body, base = measure()
     if base + output > limit:
-        raise ValueError(
+        raise ContextOverflow(
             f"Context overflow: {base} input + {output} output exceeds {limit} tokens"
         )
 

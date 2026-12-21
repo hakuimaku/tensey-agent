@@ -8,13 +8,14 @@ from contextlib import contextmanager
 from . import runtime, storage
 from .client import Client
 from .context import build_request
+from .protocol import AgentError
 
 
 @contextmanager
 def _deadline(seconds: float):
     # A socket timeout alone resets on each chunk, so it cannot bound a stream.
     def expired(signum, frame):
-        raise RuntimeError("Inference deadline exceeded")
+        raise AgentError("timeout", "Inference deadline exceeded")
 
     previous = signal.signal(signal.SIGALRM, expired)
     try:
@@ -37,10 +38,10 @@ def _release(client: Client, service: runtime.Service) -> None:
 
 def ask(
     prompt: str,
-    emit: Callable[[bytes, str], None],
+    emit: Callable[[str, str], None],
     *,
     conversation_id: int | None = None,
-) -> None:
+) -> dict:
     if not prompt.strip():
         raise ValueError("Prompt must not be empty")
     with runtime.inference_session() as (config, service, pid):
@@ -53,17 +54,17 @@ def ask(
             )
         response = []
 
-        def collect(raw: bytes, content: str) -> None:
-            emit(raw, content)
-            if content:
-                response.append(content)
+        def collect(channel: str, text: str) -> None:
+            emit(channel, text)
+            if channel == "content":
+                response.append(text)
 
         submitted = False
         try:
             with _deadline(timeout):
                 busy, size = client.slot()
                 if busy:
-                    raise RuntimeError("Backend slot is busy")
+                    raise AgentError("busy", "Backend slot is busy")
                 if size < settings["ctx_size"]:
                     raise RuntimeError("Backend context is smaller than configured")
                 body = build_request(
@@ -71,14 +72,17 @@ def ask(
                 )
                 runtime.verify_target(service, pid)
                 submitted = True
-                reason = client.stream(
+                reason, usage = client.stream(
                     body, collect if conversation_id is not None else emit
                 )
                 submitted = False
         finally:
             if submitted:
                 _release(client, service)
+        saved = False
         if conversation_id is not None and reason == "stop":
             answer = "".join(response)
             if answer.strip():
                 storage.save_turn(conversation_id, prompt, answer)
+                saved = True
+        return {"finish_reason": reason, "usage": usage, "history_saved": saved}
