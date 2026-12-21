@@ -6,7 +6,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 
 from . import runtime, storage
-from .client import Client
+from .client import BackendError, Client
 from .context import build_request
 from .protocol import AgentError
 
@@ -53,10 +53,34 @@ def ask(
                 "History is disabled. Omit --conversation or enable history."
             )
         response = []
+        title = None
+        header = None
 
         def collect(channel: str, text: str) -> None:
-            emit(channel, text)
-            if channel == "content":
+            nonlocal header, title
+            if channel != "content":
+                emit(channel, text)
+                return
+            if header is not None:
+                # Buffer only a potential first-line title, never the rest of the stream.
+                text = header + text
+                line, newline, rest = text.partition("\n")
+                prefix = "TITLE:"
+                if (
+                    not newline
+                    and len(line) <= 256
+                    and (prefix.startswith(line) or line.startswith(prefix))
+                ):
+                    header = text
+                    return
+                header = None
+                if newline and line.startswith(prefix) and len(line) <= 256:
+                    candidate = line.removeprefix(prefix).strip()
+                    if candidate and candidate.isprintable():
+                        title = candidate
+                        text = rest
+            if text:
+                emit(channel, text)
                 response.append(text)
 
         submitted = False
@@ -67,8 +91,16 @@ def ask(
                     raise AgentError("busy", "Backend slot is busy")
                 if size < settings["ctx_size"]:
                     raise RuntimeError("Backend context is smaller than configured")
+                first = conversation_id is not None and storage.needs_title(
+                    conversation_id
+                )
+                header = "" if first else None
                 body = build_request(
-                    config, prompt, conversation_id, client.input_tokens
+                    config,
+                    prompt,
+                    conversation_id,
+                    client.input_tokens,
+                    request_title=first,
                 )
                 runtime.verify_target(service, pid)
                 submitted = True
@@ -79,10 +111,19 @@ def ask(
         finally:
             if submitted:
                 _release(client, service)
+        if header and reason == "stop":
+            # Without a newline the prefix could itself be the entire answer.
+            pending, header = header, None
+            collect("content", pending)
         saved = False
         if conversation_id is not None and reason == "stop":
             answer = "".join(response)
+            if title and not answer.strip():
+                raise BackendError("The model returned a title without an answer")
             if answer.strip():
-                storage.save_turn(conversation_id, prompt, answer)
+                if first:
+                    source = title or prompt.replace("\x00", "")
+                    title = " ".join(source.split())[:80].rstrip() or "New chat"
+                storage.save_turn(conversation_id, prompt, answer, title=title)
                 saved = True
         return {"finish_reason": reason, "usage": usage, "history_saved": saved}

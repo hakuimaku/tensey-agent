@@ -72,6 +72,14 @@ stored together after the backend sends `finish_reason=stop` and `[DONE]`.
 Empty, interrupted, failed or token-limited responses are excluded. Separate
 reasoning fields are never saved.
 
+For an empty conversation named `Untitled`, the model writes a short title
+in the user's language before answering, in the same generation. The first
+line counts toward the output budget and is separated from the answer.
+If the model omits a valid title, the beginning of your prompt can appear
+in the conversation list. Names are limited to 80 characters when generated
+automatically. Rename an empty conversation before sending to choose your
+own title. A manual rename during generation also takes precedence.
+
 ```sh
 note=$(tensey-agent memory add "I use Arch Linux")
 tensey-agent memory list

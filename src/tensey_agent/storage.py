@@ -20,6 +20,11 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE INDEX IF NOT EXISTS conversation_turns ON turns(conversation_id, id);
 """
+_NEEDS_TITLE = """
+name = 'Untitled' AND NOT EXISTS (
+    SELECT 1 FROM turns WHERE conversation_id = conversations.id
+)
+"""
 _MEMORY = """
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,9 +93,28 @@ def delete_conversation(conversation_id: int) -> None:
             raise NotFound(f"Unknown conversation {conversation_id}")
 
 
-def save_turn(conversation_id: int, prompt: str, response: str) -> None:
+def needs_title(conversation_id: int) -> bool:
+    with _database("history.sqlite3", _HISTORY) as db:
+        return (
+            db.execute(
+                f"SELECT 1 FROM conversations WHERE id = ? AND {_NEEDS_TITLE}",
+                (conversation_id,),
+            ).fetchone()
+            is not None
+        )
+
+
+def save_turn(
+    conversation_id: int, prompt: str, response: str, *, title: str | None = None
+) -> None:
     # The foreign key and non-reused conversation IDs protect against deletion during inference.
     with _database("history.sqlite3", _HISTORY) as db:
+        # A manual rename during generation takes precedence. Commit both writes together.
+        if title:
+            db.execute(
+                f"UPDATE conversations SET name = ? WHERE id = ? AND {_NEEDS_TITLE}",
+                (title, conversation_id),
+            )
         db.execute(
             "INSERT INTO turns(conversation_id, prompt, response) VALUES (?, ?, ?)",
             (conversation_id, prompt, response),

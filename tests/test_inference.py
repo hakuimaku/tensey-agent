@@ -53,6 +53,55 @@ class InferenceTests(unittest.TestCase):
         )
         self.verify.assert_called_once_with(self.service, 43)
 
+    def test_first_title_uses_one_stream_and_preserves_the_answer(self):
+        cid = storage.create_conversation()
+        self.config["runtime"]["reasoning"] = "on"
+        emitted = []
+
+        def stream(body, emit):
+            self.assertEqual(body, self.client.input_tokens.call_args.args[0])
+            request = json.loads(body)
+            self.assertNotIn("grammar", request)
+            self.assertIn("TITLE:", request["messages"][0]["content"])
+            emit("reasoning", "thinking")
+            emit("content", "TIT")
+            emit("content", "LE: Sắp xếp nổi bọt")
+            emit("content", "\n  Kết quả")
+            emit("content", "\n")
+            return "stop", None
+
+        self.client.stream.side_effect = stream
+        inference.ask("Sort", lambda *args: emitted.append(args), conversation_id=cid)
+        self.client.stream.assert_called_once()
+        self.assertEqual(
+            emitted,
+            [("reasoning", "thinking"), ("content", "  Kết quả"), ("content", "\n")],
+        )
+        with storage.conversation(cid) as (name, turns):
+            self.assertEqual(name, "Sắp xếp nổi bọt")
+            self.assertEqual(list(turns), [("Sort", "  Kết quả\n")])
+
+        self.client.stream.side_effect = None
+        inference.ask("More", Mock(), conversation_id=cid)
+        self.assertNotIn(b"TITLE:", self.client.stream.call_args.args[0])
+
+    def test_title_fallback_and_manual_rename(self):
+        for rename in (False, True):
+            cid = storage.create_conversation()
+
+            def stream(body, emit, rename=rename, cid=cid):
+                if rename:
+                    storage.rename_conversation(cid, "My title")
+                    emit("content", "TITLE: Suggested\n")
+                emit("content", "Answer")
+                return "stop", None
+
+            self.client.stream.side_effect = stream
+            inference.ask("  Hello\n  world ", Mock(), conversation_id=cid)
+            with storage.conversation(cid) as (name, turns):
+                self.assertEqual(name, "My title" if rename else "Hello world")
+                self.assertEqual(list(turns), [("  Hello\n  world ", "Answer")])
+
     def test_only_complete_turns_are_saved(self):
         cid = storage.create_conversation()
         prompt = "  Hello\n"
@@ -77,7 +126,7 @@ class InferenceTests(unittest.TestCase):
         for error in (KeyboardInterrupt, RuntimeError, BrokenPipeError):
 
             def fail(body, emit, failure=error):
-                emit("content", "partial")
+                emit("content", "TITLE: Incomplete\npartial")
                 raise failure
 
             self.client.stream.side_effect = fail
@@ -85,7 +134,7 @@ class InferenceTests(unittest.TestCase):
                 inference.ask("hello", Mock(), conversation_id=cid)
 
         def truncated(body, emit):
-            emit("content", "partial")
+            emit("content", "TITLE: Incomplete\npartial")
             return "length", None
 
         self.client.stream.side_effect = truncated
@@ -93,7 +142,8 @@ class InferenceTests(unittest.TestCase):
         self.client.stream.side_effect = None
         self.client.stream.return_value = ("stop", None)
         inference.ask("hello", Mock(), conversation_id=cid)
-        with storage.conversation(cid) as (_, turns):
+        with storage.conversation(cid) as (name, turns):
+            self.assertEqual(name, "Untitled")
             self.assertEqual(list(turns), [])
 
     def test_disabled_history_rejects_explicit_conversation(self):
