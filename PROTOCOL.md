@@ -38,6 +38,14 @@ Use `error.code` for decisions. The message is for display and can change.
 IDs are positive integers. Lists show newest records first. Turns are in
 chronological order. Empty lists and conversations have empty arrays.
 
+An empty conversation named `Untitled` is named when its first turn commits.
+The same completion supplies the title and answer. A valid initial `TITLE:`
+line is excluded from content deltas and the stored answer. Usage includes
+the title tokens. If the header is missing or invalid, the name comes from
+the prompt. Automatic names use up to 80 characters with whitespace collapsed.
+Read `name` through `conversation list` or `conversation show` after
+`history_saved: true`. There is no separate title event.
+
 ## Streaming
 
 Run `tensey-agent ask --jsonl [--conversation ID]` with a prompt argument

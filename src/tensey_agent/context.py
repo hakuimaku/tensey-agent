@@ -8,6 +8,11 @@ from collections.abc import Callable
 from . import storage
 from .protocol import ContextOverflow
 
+_TITLE_INSTRUCTION = (
+    "On the first line write TITLE: followed by a short plain-text conversation title "
+    "(3 to 6 words in the user's language). Start your answer on the next line."
+)
+
 _COMMON = frozenset(
     re.findall(
         r"\w+",
@@ -41,8 +46,12 @@ def build_request(
     prompt: str,
     conversation_id: int | None,
     count_tokens: Callable[[bytes], int],
+    *,
+    request_title: bool = False,
 ) -> bytes:
     system = config["prompt"]["system"]
+    if request_title:
+        system = f"{system}\n\n{_TITLE_INSTRUCTION}" if system else _TITLE_INSTRUCTION
     output = config["inference"]["max_tokens"]
     limit = config["runtime"]["ctx_size"]
     history = config["history"]
@@ -80,7 +89,7 @@ def build_request(
 
     # Measure each section's added cost after template expansion, including role markers.
     used = base
-    if conversation_id is not None:
+    if conversation_id is not None and not request_title:
         ceiling = min(limit - output, base + history["max_context_tokens"])
         with storage.conversation(conversation_id, newest_first=True) as (_, rows):
             for question, answer in rows:
