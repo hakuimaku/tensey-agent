@@ -14,8 +14,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
-from .config import load_config, xdg_paths
-from .protocol import AgentError, RuntimeSetupError
+# The isolated supervisor must import the exact package that started it.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tensey_agent.config import load_config, xdg_paths
+from tensey_agent.protocol import AgentError, RuntimeSetupError
 
 COMMANDS = ("doctor", "start", "stop", "restart", "status")
 UNIT = "tensey-agent.service"
@@ -23,7 +27,7 @@ HOST = "127.0.0.1"
 MIB = 1024 * 1024
 HWMON = Path("/sys/class/hwmon")
 MEMINFO = Path("/proc/meminfo")
-SUPERVISOR = ["-I", "-m", "tensey_agent.runtime"]
+SUPERVISOR = ["-I", "-B", str(Path(__file__).resolve())]
 
 
 class Service(NamedTuple):

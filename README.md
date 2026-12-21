@@ -12,6 +12,12 @@ tensey-agent --version
 tensey-agent --check-config
 ```
 
+To run directly from a source tree with the system interpreter, use
+`python3 -I -B src/tensey_agent` in place of `tensey-agent`. For example,
+`python3 -I -B src/tensey_agent config schema` works without installation.
+The supervisor uses the same package location. Stop a running service
+before switching package locations or updating its source.
+
 ## Ask
 
 ```sh

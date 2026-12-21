@@ -4,9 +4,8 @@ import signal
 import sqlite3
 import subprocess
 import sys
-from importlib.metadata import version
 
-from . import config, protocol, storage
+from . import __version__, config, protocol, storage
 from .inference import ask
 from .runtime import COMMANDS, manage
 
@@ -145,7 +144,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="tensey-agent", description="Manage and query one local llama-server."
     )
     parser.add_argument(
-        "--version", action="version", version=f"%(prog)s {version('tensey-agent')}"
+        "--version", action="version", version=f"%(prog)s {__version__}"
     )
     parser.add_argument(
         "--check-config",
