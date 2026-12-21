@@ -83,9 +83,17 @@ class RuntimeTests(unittest.TestCase):
                     with (
                         self.subTest(key=key),
                         patch.dict(self.config[section], {key: value + 1}),
-                        self.assertRaisesRegex(RuntimeError, "restart required"),
+                        self.assertRaisesRegex(
+                            RuntimeError, "settings or files changed"
+                        ),
                     ):
                         runtime._status(service, runtime._settings(self.config))
+        for name, value in (("reasoning", "on"), ("chat_template", "chatml")):
+            with (
+                patch.dict(self.config["runtime"], {name: value}),
+                self.assertRaisesRegex(RuntimeError, "settings or files changed"),
+            ):
+                runtime._status(service, runtime._settings(self.config))
         replacement = self.model.with_suffix(".new")
         replacement.write_bytes(self.model.read_bytes())
         replacement.replace(self.model)

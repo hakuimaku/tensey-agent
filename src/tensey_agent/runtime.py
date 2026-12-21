@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -61,7 +62,7 @@ def _settings(config: dict) -> dict:
     return {
         "model": str(model),
         "runtime": {**config["runtime"], "server_bin": str(binary)},
-        "safety": config["safety"],
+        "safety": config["safety"].copy(),
         "weights": _identity(model),
         "binary": _identity(binary),
     }
@@ -69,7 +70,7 @@ def _settings(config: dict) -> dict:
 
 def _command(settings: dict) -> list[str]:
     runtime = settings["runtime"]
-    return [
+    args = [
         runtime["server_bin"],
         "--model",
         settings["model"],
@@ -97,8 +98,22 @@ def _command(settings: dict) -> list[str]:
         f"http://{HOST}:{runtime['port']}",
         "--no-mmproj",
         "--no-warmup",
+        "--no-context-shift",
+        "--jinja",
+        "--reasoning",
+        runtime["reasoning"],
+        "--reasoning-budget",
+        str(runtime["reasoning_budget"]),
         *([] if runtime["gpu_layers"] else ["--device", "none"]),
     ]
+
+    if runtime["chat_template"]:
+        args.extend(["--chat-template", runtime["chat_template"]])
+    if runtime["reasoning_format"] != "auto":
+        args.extend(["--reasoning-format", runtime["reasoning_format"]])
+    if runtime["reasoning_effort"] != "default":
+        args.extend(["--reasoning-effort", runtime["reasoning_effort"]])
+    return args
 
 
 def _server_env() -> dict[str, str]:
@@ -274,7 +289,7 @@ def _service() -> Service | None:
     return Service(pid, args[4], json.loads(args[6]))
 
 
-def _status(service: Service, settings: dict) -> str:
+def _ready_pid(service: Service, settings: dict) -> int:
     pid = service.pid
     if service.settings != settings:
         raise RuntimeError("Runtime settings or files changed; restart required")
@@ -289,8 +304,15 @@ def _status(service: Service, settings: dict) -> str:
             and Path(f"/proc/{child}/exe").samefile(settings["runtime"]["server_bin"])
             and _healthy(child, port)
         ):
-            return f"ready: {settings['model']} (PID {child}, {HOST}:{port})"
+            return child
     raise RuntimeError("Managed llama-server is unhealthy; restart required")
+
+
+def _status(service: Service, settings: dict) -> str:
+    pid = _ready_pid(service, settings)
+    return (
+        f"ready: {settings['model']} (PID {pid}, {HOST}:{settings['runtime']['port']})"
+    )
 
 
 def _stop() -> None:
@@ -330,6 +352,8 @@ def _launch(settings: dict, limit: int) -> str:
         service = _service()
         if service and service.token == token:
             _stop()
+        if isinstance(error, KeyboardInterrupt):
+            raise
         reason = str(error).partition("\n")[0].rstrip(".") or "interrupted"
         raise RuntimeError(
             f"Startup failed: {reason}. Check journalctl --user -u {UNIT}"
@@ -385,7 +409,8 @@ def _manage(action: str) -> str:
     )
 
 
-def manage(action: str) -> str:
+@contextmanager
+def _locked():
     directory = xdg_paths().runtime_dir
     if directory is None:
         raise RuntimeError("Set an absolute XDG_RUNTIME_DIR")
@@ -401,7 +426,37 @@ def manage(action: str) -> str:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError("Another runtime operation is in progress") from error
+        yield
+
+
+def manage(action: str) -> str:
+    with _locked():
         return _manage(action)
+
+
+@contextmanager
+def inference_session():
+    """Keep lifecycle operations and other requests out until the slot is released."""
+    with _locked():
+        service = _service()
+        if service is None:
+            _manage("start")
+            service = _service()
+        if service is None:
+            raise RuntimeError("Runtime disappeared during startup")
+        config = load_config()
+        pid = _ready_pid(service, _settings(config))
+        yield config, service, pid
+
+
+def verify_target(service: Service, pid: int) -> None:
+    if _service() != service or _ready_pid(service, _settings(load_config())) != pid:
+        raise RuntimeError("Runtime changed before inference")
+
+
+def stop_if_current(service: Service) -> None:
+    if _service() == service:
+        _stop()
 
 
 if __name__ == "__main__":

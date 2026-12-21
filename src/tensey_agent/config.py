@@ -44,9 +44,26 @@ def _validate(name: str, value: object, default: object) -> None:
     elif type(value) is not type(default):
         # TOML booleans must never pass as integer settings.
         raise ValueError(f"{name} must be of type {type(default).__name__}")
+    elif isinstance(value, str) and name.startswith("runtime."):
+        choices = {
+            "runtime.reasoning": ("auto", "on", "off"),
+            "runtime.reasoning_format": ("auto", "none", "deepseek", "deepseek-legacy"),
+            "runtime.reasoning_effort": (
+                "default",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+            ),
+        }
+        if "\0" in value or (name in choices and value not in choices[name]):
+            raise ValueError(f"Invalid value for {name}")
     elif type(value) is int:
         minimum = {
             "runtime.gpu_layers": 0,
+            "runtime.reasoning_budget": -1,
             "inference.top_k": 0,
             "inference.seed": -1,
         }.get(name, 1)

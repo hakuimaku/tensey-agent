@@ -48,8 +48,8 @@ class ConfigTests(unittest.TestCase):
         self.write_config(
             'model.path = "~/custom.gguf"\nruntime.port = 65535\n'
             'prompt.system = "Xin chào"\nhistory.enabled = false\n'
-            'inference.temperature = 0\nmemory.max_context_tokens = 64\n'
-            'safety.min_available_ram_mb = 1024'
+            "inference.temperature = 0\nmemory.max_context_tokens = 64\n"
+            "safety.min_available_ram_mb = 1024"
         )
         config = load_config()
         self.assertEqual(config["model"]["path"], str(self.home / "custom.gguf"))
@@ -89,6 +89,11 @@ class ConfigTests(unittest.TestCase):
             "runtime.threads = 1.5",
             "runtime.gpu_layers = -1",
             "runtime.startup_timeout = 0",
+            'runtime.reasoning = "sometimes"',
+            'runtime.reasoning_format = "custom"',
+            'runtime.reasoning_effort = "invalid"',
+            "runtime.reasoning_budget = -2",
+            "runtime.chat_template = false",
             "inference.temperature = -0.1",
             "inference.temperature = " + "9" * 400,
             "inference.min_p = nan",
