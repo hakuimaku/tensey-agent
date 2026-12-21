@@ -11,6 +11,11 @@ ctx_size = 4096
 batch_size = 512
 startup_timeout = 60
 request_timeout = 180
+chat_template = ""
+reasoning = "off"
+reasoning_format = "auto"
+reasoning_effort = "default"
+reasoning_budget = -1
 
 [inference]
 max_tokens = 1024
