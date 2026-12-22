@@ -4,10 +4,12 @@ import signal
 import sqlite3
 import subprocess
 import sys
+from contextlib import nullcontext
 
 from . import __version__, config, protocol, storage
+from .control import RequestControl
 from .inference import ask, memory_status
-from .runtime import COMMANDS, manage
+from .runtime import COMMANDS, manage, thermal_status
 
 
 class Parser(argparse.ArgumentParser):
@@ -22,29 +24,54 @@ def _cancel(signum, frame):
     raise KeyboardInterrupt
 
 
-def _ask(args: argparse.Namespace) -> None:
+def _ask(args: argparse.Namespace, send) -> dict:
     signal.signal(signal.SIGTERM, _cancel)
     signal.signal(signal.SIGHUP, _cancel)
     if args.jsonl:
-        protocol.send(event="start", conversation_id=args.conversation)
+        send(event="start", conversation_id=args.conversation)
     prompt = sys.stdin.buffer.read().decode() if args.stdin else args.prompt
 
     def emit(channel: str, text: str) -> None:
         if args.jsonl:
-            protocol.send(event="delta", channel=channel, text=text)
+            send(event="delta", channel=channel, text=text)
         elif channel == "content":
             protocol.write(text.encode())
 
-    result = ask(prompt, emit, conversation_id=args.conversation)
-    if args.jsonl:
-        protocol.send(event="done", **result)
-    elif result["memory"]["status"] in (
+    def report(snapshot, tty):
+        if args.jsonl:
+            send(event="thermal", thermal=snapshot, wait=False)
+        elif snapshot["state"] == "warning":
+            critical = snapshot["critical_sensor"]
+            sensor = critical or snapshot["warning_sensor"] or snapshot["sensor"] or {}
+            temperature = snapshot["temperature_c"]
+            reading = (
+                f"{temperature:g} °C" if temperature is not None else "unavailable"
+            )
+            source = sensor.get("label") or sensor.get("input") or "unknown sensor"
+            alarm = "Critical CPU thermal alarm" if critical else "CPU thermal warning"
+            action = (
+                'Type "stop" and press Enter to stop the model.'
+                if tty
+                else 'Run "tensey-agent stop" to stop the model.'
+            )
+            print(
+                f"{alarm}: {reading} ({source}). {action}", file=sys.stderr, flush=True
+            )
+
+    notify = report if args.thermal_events or not args.jsonl else None
+    control = RequestControl(notify, interactive=not args.jsonl)
+    try:
+        result = ask(prompt, emit, conversation_id=args.conversation, control=control)
+    finally:
+        control.wait_for_stop()
+    if not args.jsonl and result["memory"]["status"] in (
         "over_budget",
         "insufficient_context",
         "unavailable",
     ):
         reason = result["memory"]["status"].replace("_", " ")
         print(f"Shared memory skipped ({reason}).", file=sys.stderr)
+    return result
 
 
 def _identifier(text: str) -> int:
@@ -114,6 +141,11 @@ def _print_result(args: argparse.Namespace, data: dict) -> None:
             )
         else:
             print(state)
+    elif args.command == "thermal":
+        temperature = data["temperature_c"]
+        reading = f" · {temperature:g} °C" if temperature is not None else ""
+        reason = f" · {data['reason'].replace('_', ' ')}" if data["reason"] else ""
+        print(f"CPU thermal state: {data['state']}{reading}{reason}")
     elif args.check_config:
         print("Configuration is valid.")
     elif args.action == "status":
@@ -182,6 +214,9 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
     for name in COMMANDS:
         commands.add_parser(name)
+    commands.add_parser(
+        "thermal", help="read the current CPU thermal snapshot"
+    ).add_subparsers(dest="action", required=True).add_parser("status")
     query = commands.add_parser("ask", help="stream a response to one prompt")
     query.add_argument(
         "--conversation",
@@ -198,6 +233,11 @@ def _parser() -> argparse.ArgumentParser:
         "--jsonl",
         action="store_true",
         help="stream versioned integration events",
+    )
+    query.add_argument(
+        "--thermal-events",
+        action="store_true",
+        help="include thermal transitions in the JSONL stream",
     )
     conversations = commands.add_parser(
         "conversation", help="manage saved conversations"
@@ -258,6 +298,12 @@ def _main() -> int:
     if "--json" in options:
         argv.remove("--json")
         argv.insert(0, "--json")
+    # Parsing errors retain their existing standalone response. The writer starts with ask.
+    with protocol.stream_output() if stream else nullcontext(protocol.send) as send:
+        return _run_command(argv, stream, machine, send)
+
+
+def _run_command(argv, stream, machine, send) -> int:
     try:
         parser = _parser()
         args = parser.parse_args(argv)
@@ -268,12 +314,15 @@ def _main() -> int:
         if args.command == "ask":
             if args.json:
                 parser.error("Use ask --jsonl for streamed responses")
-            _ask(args)
-            return 0
-        if args.command == "config":
+            if args.thermal_events and not args.jsonl:
+                parser.error("--thermal-events requires --jsonl")
+            result = _ask(args, send)
+        elif args.command == "config":
             result = _config(args.action)
         elif args.command in ("conversation", "memory"):
             result = _records(args)
+        elif args.command == "thermal":
+            result = thermal_status()
         elif args.command:
             result = manage(args.command)
         elif args.check_config:
@@ -284,14 +333,15 @@ def _main() -> int:
         else:
             parser.print_help()
             return 0
-        if machine:
-            protocol.send(ok=True, data=result)
-        else:
-            _print_result(args, result)
-        return 0
+        if not stream:
+            if machine:
+                send(ok=True, data=result)
+            elif args.command != "ask":
+                _print_result(args, result)
+            return 0
     except KeyboardInterrupt:
         return protocol.failure(
-            "cancelled", "Cancelled", stream=stream, machine=machine
+            "cancelled", "Cancelled", stream=stream, machine=machine, emit=send
         )
     except (
         ValueError,
@@ -304,8 +354,11 @@ def _main() -> int:
         TypeError,
     ) as error:
         return protocol.failure(
-            _code(error), str(error), stream=stream, machine=machine
+            _code(error), str(error), stream=stream, machine=machine, emit=send
         )
+
+    send(event="done", **result)
+    return 0
 
 
 def main() -> None:

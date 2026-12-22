@@ -5,13 +5,16 @@ import http.client
 import json
 import os
 import re
+import select
+import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import NamedTuple
 
@@ -29,6 +32,7 @@ HOST = "127.0.0.1"
 MIB = 1024 * 1024
 MEMINFO = Path("/proc/meminfo")
 SUPERVISOR = ["-I", "-B", str(Path(__file__).resolve())]
+STOP_TIMEOUT = 8
 
 
 class Service(NamedTuple):
@@ -215,23 +219,41 @@ def _supervise(settings: dict, limit: int, token: str) -> None:
     _check_port(runtime["port"])
     deadline = time.monotonic() + runtime["startup_timeout"]
     notify = os.environ.pop("NOTIFY_SOCKET")
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        _serve(settings, monitor, notify, deadline, lambda: stopping)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _serve(settings, monitor, notify, deadline, stopping):
+    if stopping():
+        return
     ready = False
+    port = settings["runtime"]["port"]
     child = subprocess.Popen(_command(settings), env=_server_env())
     try:
-        while child.poll() is None:
+        while not stopping() and child.poll() is None:
             _check_ram(settings["safety"])
             monitor.publish(thermal.read_cpu_sensors())
             if not ready:
                 if time.monotonic() >= deadline:
                     raise RuntimeError("llama-server startup timed out")
-                if _healthy(child.pid, runtime["port"]):
+                if _healthy(child.pid, port):
                     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
                         if notify.startswith("@"):
                             notify = "\0" + notify[1:]
                         sock.sendto(b"READY=1", notify)
                     ready = True
             time.sleep(thermal.SAMPLE_INTERVAL)
-        raise RuntimeError(f"llama-server exited with status {child.returncode}")
+        if not stopping():
+            raise RuntimeError(f"llama-server exited with status {child.returncode}")
     finally:
         child.kill()
         child.wait()
@@ -254,17 +276,22 @@ def _run(args: list[str], timeout: int = 5) -> str:
     return result.stdout
 
 
-def _service() -> Service | None:
+def _unit(timeout: float = 5) -> dict:
     output = _run(
         [
             "systemctl",
             "--user",
             "show",
             UNIT,
-            "--property=LoadState,Transient,Description,MainPID,ControlGroup,InvocationID",
-        ]
+            "--property=LoadState,ActiveState,Transient,Description,MainPID,ControlGroup,InvocationID",
+        ],
+        timeout=timeout,
     )
-    props = dict(line.split("=", 1) for line in output.splitlines())
+    return dict(line.split("=", 1) for line in output.splitlines())
+
+
+def _service(timeout: float = 5) -> Service | None:
+    props = _unit(timeout)
     if props["LoadState"] == "not-found":
         return None
 
@@ -356,21 +383,46 @@ def _status(service: Service, settings: dict) -> dict:
     }
 
 
-def _stop() -> None:
-    try:
-        _run(["systemctl", "--user", "stop", UNIT], timeout=8)
-    except (RuntimeError, subprocess.TimeoutExpired):
-        # A transient unit can be collected after the ownership check.
-        with suppress(OSError, RuntimeError, subprocess.TimeoutExpired):
-            state = _run(
-                ["systemctl", "--user", "show", UNIT, "--property=LoadState", "--value"]
+def _verify_stopped(service: Service, deadline: float) -> None:
+    while (remaining := deadline - time.monotonic()) > 0:
+        unit = _unit(timeout=min(1, remaining))
+        if unit["LoadState"] == "not-found":
+            return
+        if unit.get("InvocationID") != service.invocation_id:
+            raise RuntimeError(
+                "Runtime changed while stopping; replacement left running"
             )
-            if state.strip() == "not-found":
-                return
-        raise
+        time.sleep(min(0.05, remaining))
+    raise AgentError("timeout", "Could not confirm runtime stopped")
 
 
-def _launch(settings: dict, limit: int) -> dict:
+def _stop(service: Service) -> None:
+    deadline = time.monotonic() + STOP_TIMEOUT
+    try:
+        fd = os.pidfd_open(service.pid)
+    except ProcessLookupError:
+        _verify_stopped(service, deadline)
+        return
+    try:
+        # A stop by unit name would also target a replacement created after this check.
+        unit = _unit()
+        if unit["LoadState"] != "not-found":
+            if _service() != service:
+                raise RuntimeError(
+                    "Runtime changed before Stop; replacement left running"
+                )
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            exited = select.poll()
+            exited.register(fd, select.POLLIN)
+            if not exited.poll(max(0, int((deadline - time.monotonic()) * 1000))):
+                raise AgentError("timeout", "Managed supervisor did not exit")
+    finally:
+        os.close(fd)
+    _verify_stopped(service, deadline)
+
+
+def _launch(settings: dict, limit: int, on_target=None) -> dict:
     token = uuid.uuid4().hex
     timeout = settings["runtime"]["startup_timeout"]
     # Type=notify keeps systemd-run waiting until the owned socket passes /health.
@@ -395,6 +447,8 @@ def _launch(settings: dict, limit: int) -> dict:
         json.dumps(settings),
     ]
     try:
+        if on_target is not None:
+            on_target(token)
         _run(args, timeout=timeout + 5)
         service = _service()
         if not service or service.token != token:
@@ -404,7 +458,7 @@ def _launch(settings: dict, limit: int) -> dict:
         try:
             service = _service()
             if service and service.token == token:
-                _stop()
+                _stop(service)
         except Exception as cleanup_error:
             error.add_note(f"Startup cleanup failed: {cleanup_error}")
         if isinstance(error, KeyboardInterrupt):
@@ -415,14 +469,10 @@ def _launch(settings: dict, limit: int) -> dict:
         ) from error
 
 
-def _manage(action: str) -> dict:
+def _manage(action: str, on_target=None) -> dict:
     if action not in COMMANDS:
         raise ValueError(f"Unknown runtime action: {action}")
     service = _service()
-    if action == "stop":
-        if service:
-            _stop()
-        return {"state": "stopped"}
     if action == "status" and not service:
         return {"state": "stopped"}
     settings = _settings(load_config())
@@ -446,7 +496,7 @@ def _manage(action: str) -> dict:
     if service and action == "restart":
         if service.settings["runtime"]["port"] != runtime["port"]:
             _check_port(runtime["port"])
-        _stop()
+        _stop(service)
         service = None
     available = _check_ram(
         settings["safety"], 0 if service else settings["weights"]["size"]
@@ -464,15 +514,18 @@ def _manage(action: str) -> dict:
             "cpu_temperature_c": sensor.temperature_c if sensor else None,
         }
     return _launch(
-        settings, (available - settings["safety"]["min_available_ram_mb"]) * MIB
+        settings,
+        (available - settings["safety"]["min_available_ram_mb"]) * MIB,
+        on_target,
     )
 
 
-def _runtime_directory() -> Path:
+def _runtime_directory(*, create=True) -> Path:
     directory = xdg_paths().runtime_dir
     if directory is None:
         raise RuntimeError("Set an absolute XDG_RUNTIME_DIR")
-    directory.mkdir(mode=0o700, exist_ok=True)
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
     if (
         directory.is_symlink()
         or directory.stat().st_uid != os.getuid()
@@ -483,19 +536,74 @@ def _runtime_directory() -> Path:
 
 
 @contextmanager
-def _locked():
-    directory = _runtime_directory()
-    with (directory / "runtime.lock").open("a") as lock:
+def _file_lock(path: Path, mode: int):
+    fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_WRONLY, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError(f"Unsafe runtime lock: {path}")
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise AgentError(
                 "busy", "Another runtime operation is in progress"
             ) from error
         yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _locked():
+    directory = _runtime_directory()
+    with ExitStack() as stack:
+        with _file_lock(directory / "stop.lock", fcntl.LOCK_SH):
+            stack.enter_context(_file_lock(directory / "runtime.lock", fcntl.LOCK_EX))
+        yield
+
+
+def manual_stop(cancel_active, target=None) -> dict:
+    directory = _runtime_directory()
+    with _file_lock(directory / "stop.lock", fcntl.LOCK_EX):
+        service = _service()
+        if target is not None and service is not None and service != target:
+            raise RuntimeError("Runtime changed before Stop; replacement left running")
+        target = target or service
+        deadline = time.monotonic() + STOP_TIMEOUT
+        cancel_sent = False
+        while True:
+            try:
+                with _file_lock(directory / "runtime.lock", fcntl.LOCK_EX):
+                    service = _service()
+                    if service is not None:
+                        if service != target:
+                            raise RuntimeError(
+                                "Runtime changed before Stop; replacement left running"
+                            )
+                        _stop(service)
+                    elif target is not None:
+                        _verify_stopped(target, deadline)
+                    return {"state": "stopped"}
+            except AgentError as error:
+                if error.code != "busy":
+                    raise
+            if time.monotonic() >= deadline:
+                raise AgentError(
+                    "timeout", "Runtime operation did not release its lock"
+                )
+            if not cancel_sent:
+                candidate = target or _service()
+                if candidate is not None and cancel_active(directory, candidate):
+                    target = candidate
+                    cancel_sent = True
+            time.sleep(0.05)
 
 
 def manage(action: str) -> dict:
+    if action == "stop":
+        from tensey_agent.control import cancel_request
+
+        return manual_stop(cancel_request)
     with _locked():
         return _manage(action)
 
@@ -509,15 +617,17 @@ def tokenizer_session(config: dict):
 
 
 @contextmanager
-def inference_session():
+def inference_session(control=None):
     """Keep lifecycle operations and other requests out until the slot is released."""
-    with _locked():
+    with _locked(), control if control is not None else nullcontext():
         service = _service()
         if service is None:
-            _manage("start")
+            _manage("start", on_target=control.bind if control is not None else None)
             service = _service()
         if service is None:
             raise RuntimeError("Runtime disappeared during startup")
+        if control is not None:
+            control.bind(service.token)
         config = load_config()
         pid = _ready_pid(service, _settings(config))
         yield config, service, pid
@@ -530,7 +640,32 @@ def verify_target(service: Service, pid: int) -> None:
 
 def stop_if_current(service: Service) -> None:
     if _service() == service:
-        _stop()
+        _stop(service)
+
+
+def thermal_status(expected_token=None, *, timeout=5) -> dict:
+    try:
+        service = _service(timeout)
+        if service is None:
+            return thermal.unknown("runtime_stopped")
+        if expected_token is not None and service.token != expected_token:
+            return thermal.unknown("runtime_changed")
+        directory = _runtime_directory(create=False)
+        snapshot = thermal.read_snapshot(directory, service.pid, service.token)
+        if snapshot["timestamp"] is not None and _service(timeout) != service:
+            return thermal.unknown("runtime_changed")
+        return snapshot
+    except FileNotFoundError:
+        return thermal.unknown("snapshot_unavailable")
+    except (
+        OSError,
+        RuntimeError,
+        LookupError,
+        ValueError,
+        TypeError,
+        subprocess.TimeoutExpired,
+    ):
+        return thermal.unknown("runtime_unverified")
 
 
 if __name__ == "__main__":

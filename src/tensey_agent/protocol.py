@@ -3,6 +3,10 @@
 import json
 import os
 import sys
+from concurrent.futures import Future
+from contextlib import contextmanager
+from queue import SimpleQueue
+from threading import Thread
 
 VERSION = 1
 EXIT = {
@@ -55,23 +59,62 @@ def write(data: bytes) -> None:
 
 
 def send(**fields) -> None:
+    write(_packet(fields))
+
+
+def _packet(fields) -> bytes:
     packet = json.dumps(
         {"version": VERSION, **fields},
         ensure_ascii=False,
         allow_nan=False,
         separators=(",", ":"),
     )
-    write((packet + "\n").encode(errors="backslashreplace"))
+    return (packet + "\n").encode(errors="backslashreplace")
 
 
-def failure(code: str, message: str, *, stream: bool, machine: bool) -> int:
+@contextmanager
+def stream_output():
+    # Keep each JSON line intact if cancellation or the inference deadline interrupts the caller.
+    pending = SimpleQueue()
+
+    def run():
+        error = None
+        while (item := pending.get()) is not None:
+            packet, completion = item
+            if error is None:
+                try:
+                    write(packet)
+                except (OSError, OutputClosed) as failure:
+                    error = failure
+            if completion is not None:
+                if error is None:
+                    completion.set_result(None)
+                else:
+                    completion.set_exception(error)
+
+    def emit(*, wait=True, **fields):
+        completion = Future() if wait else None
+        pending.put((_packet(fields), completion))
+        if completion is not None:
+            completion.result()
+
+    thread = Thread(target=run)
+    thread.start()
+    try:
+        yield emit
+    finally:
+        pending.put(None)
+        thread.join()
+
+
+def failure(code: str, message: str, *, stream: bool, machine: bool, emit=send) -> int:
     status = EXIT[code]
     error = {"code": code, "message": message, "exit_code": status}
     if stream:
         event = "cancelled" if code == "cancelled" else "error"
-        send(event=event, error=error, history_saved=False)
+        emit(event=event, error=error, history_saved=False)
     elif machine:
-        send(ok=False, error=error)
+        emit(ok=False, error=error)
     else:
         print(f"tensey-agent: {message}", file=sys.stderr)
     return status

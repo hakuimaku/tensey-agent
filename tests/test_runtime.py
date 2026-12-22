@@ -7,7 +7,7 @@ import struct
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from tensey_agent import runtime, thermal
 from tensey_agent.config import load_config
@@ -160,6 +160,28 @@ class RuntimeTests(unittest.TestCase):
             runtime._supervise(runtime._settings(self.config), 1024, "run")
         popen.assert_not_called()
 
+    def test_supervisor_reaps_model_when_its_pinned_process_is_signaled(self):
+        sensor = thermal.Sensor(
+            "coretemp", "hwmon0", "temp1_input", "Package id 0", 43, False
+        )
+        self.prepare_supervisor([[sensor], [sensor]])
+        child = Mock()
+        child.poll.return_value = None
+        with (
+            patch.object(runtime, "_check_ram"),
+            patch.object(runtime.subprocess, "Popen", return_value=child),
+            patch.object(
+                runtime.time,
+                "sleep",
+                side_effect=lambda _: runtime.signal.raise_signal(
+                    runtime.signal.SIGTERM
+                ),
+            ),
+        ):
+            runtime._supervise(runtime._settings(self.config), 1024, "run")
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
+
     def test_hot_and_missing_readings_allow_running_until_ram_guard_stops_child(self):
         hot = thermal.Sensor(
             "coretemp", "hwmon0", "temp1_input", "Package id 0", 84, False
@@ -265,7 +287,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_startup_failure_survives_unit_collection(self):
         settings = runtime._settings(self.config)
-        for result in ("not-found\n", "loaded\n", RuntimeError("manager unavailable")):
+        for result in (None, RuntimeError("manager unavailable")):
             with (
                 self.subTest(result=result),
                 patch.object(runtime.uuid, "uuid4", return_value=Mock(hex="run")),
@@ -277,54 +299,36 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(
                     runtime,
                     "_run",
-                    side_effect=[
-                        RuntimeError("backend failed to become ready"),
-                        RuntimeError("Unit not loaded"),
-                        result,
-                    ],
-                ) as run,
+                    side_effect=RuntimeError("backend failed to become ready"),
+                ),
+                patch.object(runtime, "_stop", side_effect=result) as stop,
                 self.assertRaisesRegex(
                     RuntimeError, "Startup failed: backend failed to become ready"
                 ),
             ):
                 runtime._launch(settings, 1024)
-            self.assertEqual(run.call_count, 3)
+            stop.assert_called_once_with(runtime.Service(42, "run", settings))
 
     def test_stop_succeeds_if_unit_collected_after_ownership_check(self):
+        service = runtime.Service(42, "run", {}, "f" * 32)
         with (
-            patch.object(
-                runtime, "_service", return_value=runtime.Service(42, "run", {})
-            ),
-            patch.object(
-                runtime,
-                "_run",
-                side_effect=[RuntimeError("Unit not loaded"), "not-found\n"],
-            ) as run,
+            patch.object(runtime.os, "pidfd_open", side_effect=ProcessLookupError),
+            patch.object(runtime, "_unit", return_value={"LoadState": "not-found"}),
+            patch.object(runtime.signal, "pidfd_send_signal") as signal,
         ):
-            self.assertEqual(runtime.manage("stop"), {"state": "stopped"})
-        self.assertEqual(
-            run.call_args_list,
-            [
-                call(["systemctl", "--user", "stop", runtime.UNIT], timeout=8),
-                call(
-                    [
-                        "systemctl", "--user", "show", runtime.UNIT,
-                        "--property=LoadState", "--value",
-                    ]
-                ),
-            ],
-        )
+            runtime._stop(service)
+        signal.assert_not_called()
 
     def test_stop_preserves_failure_unless_unit_is_confirmed_missing(self):
-        for result in ("loaded\n", RuntimeError("manager unavailable")):
-            with (
-                self.subTest(result=result),
-                patch.object(
-                    runtime, "_run", side_effect=[RuntimeError("stop failed"), result]
-                ),
-                self.assertRaisesRegex(RuntimeError, "^stop failed$"),
-            ):
-                runtime._stop()
+        service = runtime.Service(42, "run", {}, "f" * 32)
+        with (
+            patch.object(runtime.os, "pidfd_open", side_effect=ProcessLookupError),
+            patch.object(
+                runtime, "_unit", side_effect=RuntimeError("manager unavailable")
+            ),
+            self.assertRaisesRegex(RuntimeError, "manager unavailable"),
+        ):
+            runtime._stop(service)
 
     def test_stop_independent_of_config(self):
         with (
@@ -336,3 +340,33 @@ class RuntimeTests(unittest.TestCase):
         ):
             self.assertEqual(runtime.manage("stop"), {"state": "stopped"})
             stop.assert_called_once()
+
+    def test_pidfd_never_signals_when_runtime_identity_changes(self):
+        service = runtime.Service(42, "run", {}, "f" * 32)
+        replacement = runtime.Service(42, "replacement", {}, "a" * 32)
+        fd = os.open(os.devnull, os.O_RDONLY)
+        with (
+            patch.object(runtime.os, "pidfd_open", return_value=fd),
+            patch.object(runtime, "_unit", return_value={"LoadState": "loaded"}),
+            patch.object(runtime, "_service", return_value=replacement),
+            patch.object(runtime.signal, "pidfd_send_signal") as send,
+            self.assertRaisesRegex(RuntimeError, "Runtime changed before Stop"),
+        ):
+            runtime._stop(service)
+        send.assert_not_called()
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_stop_times_out_without_releasing_or_signaling_locked_runtime(self):
+        directory = self.root / "tensey-agent"
+        directory.mkdir(mode=0o700)
+        service = runtime.Service(42, "run", {})
+        with (
+            runtime._file_lock(directory / "runtime.lock", fcntl.LOCK_EX),
+            patch.object(runtime, "_service", return_value=service),
+            patch.object(runtime, "STOP_TIMEOUT", 0.06),
+            patch.object(runtime, "_stop") as stop,
+            self.assertRaisesRegex(RuntimeError, "did not release its lock"),
+        ):
+            runtime.manual_stop(lambda *args: False)
+        stop.assert_not_called()

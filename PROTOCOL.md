@@ -26,6 +26,7 @@ Use `error.code` for decisions. The message is for display and can change.
 | --- | --- |
 | `status`, `start`, `restart`, `stop` | `{"state":"stopped"}` or `{"state":"ready","pid":123,"model_path":"/models/chat.gguf","host":"127.0.0.1","port":8090}` |
 | `doctor` | Same state fields plus `model_path`, `server_bin`, `available_ram_mb` (MiB) and `cpu_temperature_c` (null when no valid CPU sample is available) |
+| `thermal status` | Thermal snapshot for the current managed runtime |
 | `--check-config` | `{"valid":true}` |
 | `conversation create`, `memory add TEXT` | `{"id":1}` |
 | `conversation list` | `{"conversations":[{"id":1,"name":"Untitled"}]}` |
@@ -57,6 +58,35 @@ the prompt. Automatic names use up to 80 characters with whitespace collapsed.
 Read `name` through `conversation list` or `conversation show` after
 `history_saved: true`. There is no separate title event.
 
+## Thermal status and Stop
+
+`tensey-agent thermal status --json` reads the supervisor snapshot without
+taking the lifecycle lock or starting the model. The sample must match the
+current supervisor's PID and runtime token and be at most two seconds old.
+
+`data.state` is `normal`, `pending`, `warning` or `unknown`. Temperatures
+are in degrees Celsius in `temperature_c`, `peak_c` and
+`warning_threshold_c`. `duration_seconds` is the observed time continuously
+at or above the warning threshold. `timestamp` is Unix time in seconds.
+`sensor`, `peak_sensor`, `warning_sensor` and `critical_sensor` identify the
+respective channels, with fields `driver`, `device`, `input`, `label`,
+`temperature_c` and `critical_alarm`. `sensors` lists all sampled channels.
+The snapshot also includes `runtime_token`, `supervisor_pid` and
+`sampled_at_monotonic`. The last value is monotonic time in seconds.
+
+Unavailable measurements and sources are null. `reason` is null for usable
+thermal readings or a code such as `sensor_unavailable`, `runtime_stopped`,
+`runtime_unverified`, `runtime_changed`, `snapshot_unavailable`,
+`snapshot_invalid` or `snapshot_stale` for an unknown state. A critical
+alarm can still be reported when the channel's numeric reading is missing.
+
+`tensey-agent stop --json` works for an idle model and for a running `ask`.
+If a request is active, Stop asks that request to cancel, waits for it to
+release the lifecycle lock, and verifies the original runtime again before
+stopping it. A successful reply contains `{"state":"stopped"}` only after
+shutdown is confirmed. A replacement runtime or an unconfirmed shutdown
+produces an error. Stop never starts a model.
+
 ## Streaming
 
 Run `tensey-agent ask --jsonl [--conversation ID]` with a prompt argument
@@ -75,6 +105,12 @@ or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
 - Append zero or more `delta.text` values verbatim to separate `content`
   and `reasoning` buffers. Reasoning appears only when the model and
   template supply it separately.
+- Add `--thermal-events` to `ask --jsonl` to receive non-terminal `thermal`
+  events. Each carries a `thermal` object with the status fields above.
+  Expect it for the first verified state and for transitions in state or
+  critical alarm, including before the first `delta`. Keep it outside both
+  text buffers. Recovery or unknown state clears an active thermal warning.
+  A warning does not cancel the request.
 - Exactly one terminal event completes a stream. Treat EOF without one as
   interrupted. On `done`, `stop` means normal completion and `length` means
   the output hit a limit. Usage or individual counts can be null when
@@ -88,6 +124,8 @@ or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
   until exit. A `cancelled` or `error` terminal event has `history_saved: false`.
   Clients may keep partial cancelled output visible in the current view as
   incomplete. Only a successful terminal event can confirm saved history.
+  To cancel and stop the model, use `tensey-agent stop --json` separately;
+  the interrupted stream still ends with `cancelled`.
 - If the model stops during a request, a `backend_error` can include a
   confirmed stop reason from the supervisor's journal, such as insufficient
   RAM or llama-server exiting. Thermal warnings are logged by the supervisor.

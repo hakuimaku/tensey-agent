@@ -1,7 +1,9 @@
 """Sample CPU hwmon channels and publish the managed runtime's thermal state."""
 
 import json
+import math
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -11,6 +13,7 @@ HWMON = Path("/sys/class/hwmon")
 CPU_DRIVERS = {"coretemp", "k10temp", "zenpower"}
 SAMPLE_INTERVAL = 0.25
 MAX_SAMPLE_GAP = 4 * SAMPLE_INTERVAL
+MAX_SNAPSHOT_AGE = 2 * MAX_SAMPLE_GAP
 RECOVERY_MARGIN_C = 2
 
 
@@ -64,6 +67,92 @@ def hottest_sensor(readings: list[Sensor]) -> Sensor | None:
         key=lambda sensor: sensor.temperature_c,
         default=None,
     )
+
+
+def unknown(reason: str) -> dict:
+    snapshot = dict.fromkeys(
+        (
+            "runtime_token",
+            "supervisor_pid",
+            "timestamp",
+            "sampled_at_monotonic",
+            "temperature_c",
+            "peak_c",
+            "warning_threshold_c",
+            "duration_seconds",
+            "sensor",
+            "peak_sensor",
+            "warning_sensor",
+            "critical_sensor",
+        )
+    )
+    return {**snapshot, "state": "unknown", "reason": reason, "sensors": []}
+
+
+def read_snapshot(directory: Path, pid: int, token: str) -> dict:
+    try:
+        fd = os.open(
+            directory / "thermal.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        )
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
+                return unknown("snapshot_unavailable")
+            snapshot = json.loads(stream.read(256 * 1024))
+        if not isinstance(snapshot, dict) or unknown("").keys() - snapshot.keys() - {
+            "reason"
+        }:
+            return unknown("snapshot_invalid")
+        if snapshot["runtime_token"] != token or snapshot["supervisor_pid"] != pid:
+            return unknown("runtime_changed")
+        if snapshot["state"] not in ("normal", "pending", "warning", "unknown"):
+            return unknown("snapshot_invalid")
+        if not isinstance(snapshot["sensors"], list):
+            return unknown("snapshot_invalid")
+        for field in (
+            "timestamp",
+            "sampled_at_monotonic",
+            "warning_threshold_c",
+            "duration_seconds",
+            "peak_c",
+            "temperature_c",
+        ):
+            value = snapshot[field]
+            if field in ("peak_c", "temperature_c") and value is None:
+                continue
+            if type(value) not in (float, int) or not math.isfinite(value):
+                return unknown("snapshot_invalid")
+        sources = [
+            snapshot[key]
+            for key in ("sensor", "peak_sensor", "warning_sensor", "critical_sensor")
+            if snapshot[key] is not None
+        ]
+        for sensor in [*sources, *snapshot["sensors"]]:
+            if not isinstance(sensor, dict):
+                return unknown("snapshot_invalid")
+            reading = sensor.get("temperature_c")
+            if reading is not None and (
+                type(reading) not in (float, int) or not math.isfinite(reading)
+            ):
+                return unknown("snapshot_invalid")
+        if (
+            not 0
+            <= time.monotonic() - snapshot["sampled_at_monotonic"]
+            <= MAX_SNAPSHOT_AGE
+        ):
+            return unknown("snapshot_stale")
+        snapshot["reason"] = (
+            "sensor_unavailable" if snapshot["state"] == "unknown" else None
+        )
+        return snapshot
+    except OSError:
+        return unknown("snapshot_unavailable")
+    except (ValueError, TypeError, OverflowError):
+        return unknown("snapshot_invalid")
 
 
 def _replace_snapshot(path: Path, snapshot: dict) -> None:
