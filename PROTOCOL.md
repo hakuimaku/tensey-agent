@@ -36,6 +36,8 @@ Use `error.code` for decisions. The message is for display and can change.
 | `memory status` | `{"enabled":true,"status":"ready","entries":1,"budget_tokens":512,"used_tokens":63,"remaining_tokens":449,"over_budget_tokens":0,"reason":null}` |
 | `memory edit ID TEXT` | `{"id":1,"content":"I use Linux"}` |
 | `conversation delete ID`, `memory delete ID` | `{"id":1,"deleted":true}` |
+| `memory confirm PROPOSAL_ID` | `{"status":"committed","proposal_id":"...","operation":"add","memory_id":1,"budget_tokens":512,"used_tokens":63}` |
+| `memory reject PROPOSAL_ID` | `{"status":"rejected","proposal_id":"..."}` |
 
 IDs are positive integers. Lists show newest records first. Turns are in
 chronological order. Empty lists and conversations have empty arrays.
@@ -124,8 +126,9 @@ or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
   until exit. A `cancelled` or `error` terminal event has `history_saved: false`.
   Clients may keep partial cancelled output visible in the current view as
   incomplete. Only a successful terminal event can confirm saved history.
-  To cancel and stop the model, use `tensey-agent stop --json` separately;
-  the interrupted stream still ends with `cancelled`.
+  To cancel and stop the model, use `tensey-agent stop --json` separately.
+  If the main reply completed and only the proposal phase is interrupted,
+  expect `done` with `memory_proposal.status: "cancelled"`.
 - If the model stops during a request, a `backend_error` can include a
   confirmed stop reason from the supervisor's journal, such as insufficient
   RAM or llama-server exiting. Thermal warnings are logged by the supervisor.
@@ -139,6 +142,47 @@ Examples of alternative terminal events follow.
 ```json
 {"version":1,"event":"error","error":{"code":"invalid_request","message":"Prompt must not be empty","exit_code":2},"history_saved":false}
 ```
+
+### Conversational memory proposals
+
+Use `ask --jsonl --propose-memory` for a turn in which the user explicitly asks
+to add, update or forget a memory. An eligible turn can use one additional
+completion after the main reply. The terminal `done` gains a `memory_proposal`
+object. `delta` and `done.usage` continue to describe the main completion.
+The generated reply can claim a change before confirmation. Display the preview
+independently of that reply. Only the successful
+`memory confirm` result with `status: "committed"` confirms a database write.
+
+```json
+{"status":"proposed","proposal_id":"0123456789abcdef0123456789abcdef","operation":"update","memory_id":1,"before":"I use Linux.","after":"I use Fedora.","budget_tokens":512,"projected_used_tokens":63,"expires_at":1798000000}
+```
+
+`memory_proposal.status` takes these values.
+
+| Status | Meaning |
+| --- | --- |
+| `proposed` | Show `before` and `after` verbatim and offer confirm or reject. `before` and `memory_id` are null for add. `after` is null for delete. `expires_at` is Unix time in seconds. |
+| `none` | The model found no qualifying single change in the current turn. |
+| `disabled` | Shared memory is disabled. |
+| `skipped` | The primary completion was empty or hit its output limit. |
+| `invalid` | The candidate failed validation. `reason` identifies the failure, such as `invalid_schema`, `invalid_source`, `unknown_id`, `ambiguous_target`, `duplicate` or `incomplete_proposal`. |
+| `over_budget` | The projected profile exceeded its budget. Includes `projected_used_tokens` and `budget_tokens`. |
+| `unavailable` | The extra completion or validation could not run. `reason` gives the cause. |
+| `cancelled` | The main reply finished and the proposal phase was cancelled. `done.history_saved` retains the actual history result. |
+
+Submit `memory confirm PROPOSAL_ID --json` only after the user approves the
+preview. Confirm remeasures the projected profile under current settings and
+applies the reviewed single change in a SQLite transaction. Pass the same XDG
+runtime and state directories for all operations. Pending proposals are private
+runtime files with a five-minute lifetime. Expired files are pruned on the next
+proposal or when addressed by ID. Rejecting a proposal discards it
+without opening the model. A committed or rejected ID cannot be reused.
+An expired or consumed ID returns `not_found`. A changed profile returns
+`revision_conflict` and requires a new proposal. Confirmation may return
+`context_overflow` for a budget overrun or `backend_error` when it cannot reach
+the tokenizer. The client can retry a temporary preflight failure until expiry.
+SIGINT, SIGTERM and SIGHUP cancel confirmation until the commit boundary. If
+commit wins, the result reports `committed`.
 
 ## Configuration
 

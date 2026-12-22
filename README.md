@@ -35,7 +35,7 @@ Text mode writes only the answer as UTF-8 without adding a newline. Errors
 go to stderr. Use `ask --jsonl` for separate content and reasoning deltas,
 token counts, history status and a final `done`, `error` or `cancelled` event.
 A client can display the partial text of a cancelled response in the current
-view. Cancellation does not save a history turn.
+view. Cancellation during the main completion leaves the history unchanged.
 
 ## Integration
 
@@ -105,12 +105,30 @@ Add, edit and delete work offline, including when the profile exceeds its
 token budget. `ask --jsonl` reports whether the profile was included and its
 actual cost on that request, which can differ from the reference count.
 
+To ask the model to propose a change, opt in for that turn and give a direct
+request. For an update or deletion, include text that identifies the current
+note. For an add or update, include the new fact verbatim.
+
+```sh
+tensey-agent ask --propose-memory "Remember this fact: I use Arch Linux."
+tensey-agent memory confirm PROPOSAL_ID
+```
+
+The CLI shows the current and proposed notes and projected profile size on
+stderr. Confirm the change within five minutes or dismiss it with
+`tensey-agent memory reject PROPOSAL_ID`. Confirmation checks the latest
+profile and budget again before saving one change. It may need the running
+model's tokenizer and never starts the model. Changes to the stored profile
+require a fresh proposal. In JSONL, use the structured proposal and the
+confirmation result to determine what was saved.
+
 The two SQLite files, `history.sqlite3` and `memory.sqlite3`, contain plain
 text under `$XDG_STATE_HOME/tensey-agent` (default
 `~/.local/state/tensey-agent`). Deleting a conversation removes its turns
 and leaves notes intact. With `history.enabled = false`, `ask` rejects
-`--conversation`. With `memory.enabled = false`, it omits the profile.
-Management commands remain available in both cases.
+`--conversation`. With `memory.enabled = false`, it omits the profile and
+disables conversational proposals and confirmation. Manual memory commands
+remain available.
 
 ## Configuration
 

@@ -6,9 +6,9 @@ import subprocess
 import sys
 from contextlib import nullcontext
 
-from . import __version__, config, protocol, storage
+from . import __version__, config, memory_updates, protocol, storage
 from .control import RequestControl
-from .inference import ask, memory_status
+from .inference import ask, confirm_memory, memory_status
 from .runtime import COMMANDS, manage, thermal_status
 
 
@@ -29,6 +29,8 @@ def _ask(args: argparse.Namespace, send) -> dict:
     signal.signal(signal.SIGHUP, _cancel)
     if args.jsonl:
         send(event="start", conversation_id=args.conversation)
+    elif args.propose_memory:
+        print("Shared memory changes require confirmation.", file=sys.stderr)
     prompt = sys.stdin.buffer.read().decode() if args.stdin else args.prompt
 
     def emit(channel: str, text: str) -> None:
@@ -61,7 +63,13 @@ def _ask(args: argparse.Namespace, send) -> dict:
     notify = report if args.thermal_events or not args.jsonl else None
     control = RequestControl(notify, interactive=not args.jsonl)
     try:
-        result = ask(prompt, emit, conversation_id=args.conversation, control=control)
+        result = ask(
+            prompt,
+            emit,
+            conversation_id=args.conversation,
+            control=control,
+            propose_memory=args.propose_memory,
+        )
     finally:
         control.wait_for_stop()
     if not args.jsonl and result["memory"]["status"] in (
@@ -71,6 +79,23 @@ def _ask(args: argparse.Namespace, send) -> dict:
     ):
         reason = result["memory"]["status"].replace("_", " ")
         print(f"Shared memory skipped ({reason}).", file=sys.stderr)
+    if args.propose_memory and not args.jsonl:
+        proposal = result["memory_proposal"]
+        if proposal["status"] == "proposed":
+            proposal_id = proposal["proposal_id"]
+            used = proposal["projected_used_tokens"]
+            budget = proposal["budget_tokens"]
+            print(
+                f"Proposed memory change ({proposal['operation']})\n"
+                f"Current note {proposal['before']!r}\n"
+                f"Proposed note {proposal['after']!r}\n"
+                f"Projected profile {used}/{budget} tokens\n"
+                f"Run tensey-agent memory confirm {proposal_id} to apply it,"
+                f" or tensey-agent memory reject {proposal_id} to dismiss it.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Memory proposal {proposal['status'].replace('_', ' ')}.", file=sys.stderr)
     return result
 
 
@@ -79,6 +104,24 @@ def _identifier(text: str) -> int:
     if not 0 < value < 2**63:
         raise argparse.ArgumentTypeError("Expected a positive SQLite ID")
     return value
+
+
+def _confirm(proposal_id: str) -> dict:
+    cancelled = False
+
+    def cancel(signum, frame):
+        nonlocal cancelled
+        cancelled = True
+
+    def check_cancelled():
+        if cancelled:
+            raise KeyboardInterrupt
+
+    # The transaction checks cancellation before commit. After that boundary the
+    # result must still report the write if a signal arrives before stdout.
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, cancel)
+    return confirm_memory(proposal_id, check_cancelled)
 
 
 def _records(args: argparse.Namespace) -> dict:
@@ -110,6 +153,10 @@ def _records(args: argparse.Namespace) -> dict:
     else:
         if args.action == "status":
             return memory_status()
+        if args.action == "confirm":
+            return _confirm(args.proposal_id)
+        if args.action == "reject":
+            return memory_updates.reject(args.proposal_id)
         if args.action == "list":
             return {
                 "memories": [
@@ -162,6 +209,10 @@ def _print_result(args: argparse.Namespace, data: dict) -> None:
             print(f"{used}/{budget} tokens · {data['remaining_tokens']} remaining")
     elif args.action in ("create", "add"):
         print(data["id"])
+    elif args.action == "confirm":
+        print(f"Memory change committed ({data['operation']}, ID {data['memory_id']}).")
+    elif args.action == "reject":
+        print("Memory proposal rejected.")
     elif args.action == "list":
         for row in data.get("conversations", data.get("memories", [])):
             print(f"{row['id']}\t{row.get('name', row.get('content'))}")
@@ -239,6 +290,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="include thermal transitions in the JSONL stream",
     )
+    query.add_argument(
+        "--propose-memory",
+        action="store_true",
+        help="check this turn for a shared memory change to review",
+    )
     conversations = commands.add_parser(
         "conversation", help="manage saved conversations"
     ).add_subparsers(dest="action", required=True)
@@ -255,6 +311,8 @@ def _parser() -> argparse.ArgumentParser:
     edit = memories.add_parser("edit")
     edit.add_argument("id", type=_identifier)
     edit.add_argument("content")
+    memories.add_parser("confirm").add_argument("proposal_id", metavar="PROPOSAL_ID")
+    memories.add_parser("reject").add_argument("proposal_id", metavar="PROPOSAL_ID")
     for group in (conversations, memories):
         group.add_parser("list")
         group.add_parser("delete").add_argument("id", type=_identifier)

@@ -238,8 +238,9 @@ class ProtocolTests(unittest.TestCase):
         memory = {"status": "over_budget", "budget_tokens": 512, "used_tokens": 0}
         for fail in (False, True):
 
-            def stream(prompt, emit, *, conversation_id, control, failed=fail):
+            def stream(prompt, emit, *, conversation_id, control, propose_memory, failed=fail):
                 self.assertEqual((prompt, conversation_id), ("hello", 8))
+                self.assertFalse(propose_memory)
                 emit("reasoning", "thinking")
                 emit("content", " Chào\n")
                 if failed:

@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 
 from .config import xdg_paths
-from .protocol import NotFound
+from .protocol import AgentError, NotFound
 
 _HISTORY = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -125,31 +125,60 @@ def memories() -> list[tuple[int, str]]:
     if not (xdg_paths().state_dir / "memory.sqlite3").exists():
         return []
     with _database("memory.sqlite3", _MEMORY) as db:
-        return db.execute(
-            "SELECT id, content FROM memories ORDER BY id DESC"
-        ).fetchall()
+        return _memory_rows(db)
+
+
+def _memory_rows(db) -> list[tuple[int, str]]:
+    return db.execute("SELECT id, content FROM memories ORDER BY id DESC").fetchall()
 
 
 def add_memory(content: str) -> int:
     if not content.strip():
         raise ValueError("Memory must not be empty")
     with _database("memory.sqlite3", _MEMORY) as db:
-        return db.execute(
-            "INSERT INTO memories(content) VALUES (?)", (content,)
-        ).lastrowid
+        return _write_memory(db, "add", None, content)
 
 
 def edit_memory(memory_id: int, content: str) -> None:
     if not content.strip():
         raise ValueError("Memory must not be empty")
     with _database("memory.sqlite3", _MEMORY) as db:
-        if not db.execute(
-            "UPDATE memories SET content = ? WHERE id = ?", (content, memory_id)
-        ).rowcount:
-            raise NotFound(f"Unknown memory {memory_id}")
+        _write_memory(db, "update", memory_id, content)
 
 
 def delete_memory(memory_id: int) -> None:
     with _database("memory.sqlite3", _MEMORY) as db:
-        if not db.execute("DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount:
-            raise NotFound(f"Unknown memory {memory_id}")
+        _write_memory(db, "delete", memory_id, None)
+
+
+def _write_memory(db, operation: str, memory_id: int | None, content: str | None) -> int:
+    if operation == "add":
+        return db.execute(
+            "INSERT INTO memories(content) VALUES (?)", (content,)
+        ).lastrowid
+    if operation == "update":
+        cursor = db.execute(
+            "UPDATE memories SET content = ? WHERE id = ?", (content, memory_id)
+        )
+    elif operation == "delete":
+        cursor = db.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+    else:
+        raise ValueError("Unknown memory operation")
+    if not cursor.rowcount:
+        raise NotFound(f"Unknown memory {memory_id}")
+    return memory_id
+
+
+def commit_memory_change(expected, change, authorize) -> int:
+    with _database("memory.sqlite3", _MEMORY) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if _memory_rows(db) != expected:
+            raise AgentError(
+                "revision_conflict", "Shared memory changed. Request a new proposal."
+            )
+        memory_id = _write_memory(
+            db, change["operation"], change["memory_id"], change["after"]
+        )
+        # A concurrent rejection can still roll back the write if it claims the proposal first.
+        authorize()
+        return memory_id
