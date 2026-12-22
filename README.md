@@ -43,6 +43,9 @@ Use `--json` on runtime, conversation and memory commands. Configuration
 commands always return JSON. See [Integration protocol v1](PROTOCOL.md) for
 the complete event, response, error and configuration contracts.
 
+The shared memory UI guide covers capacity display, request-level status and
+the confirmation flow. [Shared memory UI](PROTOCOL.md#shared-memory-ui)
+
 ```sh
 tensey-agent status --json
 tensey-agent conversation list --json
@@ -104,6 +107,9 @@ when the tokenizer cannot be reached. The command never starts the runtime.
 Add, edit and delete work offline, including when the profile exceeds its
 token budget. `ask --jsonl` reports whether the profile was included and its
 actual cost on that request, which can differ from the reference count.
+The shared profile includes a reference wrapper that also costs tokens.
+Small budgets may leave room for only a short note. The answer can still
+omit a fact or use it incorrectly after the profile is included.
 
 To ask the model to propose a change, opt in for that turn and give a direct
 request. For an update or deletion, include text that identifies the current
