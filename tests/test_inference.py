@@ -206,6 +206,32 @@ class InferenceTests(unittest.TestCase):
             runtime.stop_if_current(self.service)
         stop.assert_not_called()
 
+    def test_cancellation_survives_unit_collection(self):
+        for result in ("not-found\n", "loaded\n"):
+            self.client.slot.side_effect = [(False, 4096), OSError("no slot response")]
+            self.client.stream.side_effect = KeyboardInterrupt
+            with (
+                self.subTest(result=result),
+                patch.object(runtime, "_service", return_value=self.service),
+                patch.object(
+                    runtime, "_run", side_effect=[RuntimeError("Unit not loaded"), result]
+                ) as run,
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                inference.ask("hello", Mock())
+            self.assertEqual(run.call_count, 2)
+
+    def test_backend_error_survives_failed_cleanup(self):
+        self.client.slot.side_effect = [(False, 4096), OSError("no slot response")]
+        self.client.stream.side_effect = BackendError("Incomplete chat stream")
+        with (
+            patch.object(
+                runtime, "_service", side_effect=FileNotFoundError("supervisor gone")
+            ),
+            self.assertRaisesRegex(BackendError, "^Incomplete chat stream$"),
+        ):
+            inference.ask("hello", Mock())
+
     def test_deadline_interrupts_a_continuous_stream(self):
         self.config["runtime"]["request_timeout"] = 0.05
 
