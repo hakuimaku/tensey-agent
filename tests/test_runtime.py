@@ -29,6 +29,30 @@ class RuntimeTests(unittest.TestCase):
         self.config["model"]["path"] = str(self.model)
         self.config["runtime"]["server_bin"] = "/bin/true"
 
+    def test_failure_reason_uses_only_the_current_supervisor_journal(self):
+        invocation_id = "f" * 32
+        service = runtime.Service(42, "run", self.config, invocation_id)
+        with (
+            patch.object(runtime.time, "sleep"),
+            patch.object(
+                runtime,
+                "_run",
+                side_effect=[
+                    RuntimeError("journalctl exited 1"),
+                    "CPU temperature 89.0 °C reached the safety limit\n",
+                ],
+            ) as journal,
+        ):
+            self.assertEqual(
+                runtime.failure_reason(service),
+                "Model stopped because the CPU reached 89.0 °C (limit 82 °C).",
+            )
+        self.assertEqual(journal.call_count, 2)
+        args = journal.call_args.args[0]
+        self.assertIn(f"_SYSTEMD_USER_UNIT={runtime.UNIT}", args)
+        self.assertIn(f"_SYSTEMD_INVOCATION_ID={invocation_id}", args)
+        self.assertIn("_PID=42", args)
+
     def test_gguf_header_required(self):
         for contents in (
             b"GGUF",

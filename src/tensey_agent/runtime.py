@@ -4,6 +4,7 @@ import fcntl
 import http.client
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -34,6 +35,7 @@ class Service(NamedTuple):
     pid: int
     token: str
     settings: dict
+    invocation_id: str = ""
 
 
 def _identity(path: Path) -> dict[str, int]:
@@ -269,7 +271,7 @@ def _service() -> Service | None:
             "--user",
             "show",
             UNIT,
-            "--property=LoadState,Transient,Description,MainPID,ControlGroup",
+            "--property=LoadState,Transient,Description,MainPID,ControlGroup,InvocationID",
         ]
     )
     props = dict(line.split("=", 1) for line in output.splitlines())
@@ -293,7 +295,49 @@ def _service() -> Service | None:
         or group.name != UNIT
     ):
         raise RuntimeError(f"Refusing to manage an unrelated {UNIT}")
-    return Service(pid, args[4], json.loads(args[6]))
+    return Service(pid, args[4], json.loads(args[6]), props.get("InvocationID", ""))
+
+
+def failure_reason(service: Service) -> str | None:
+    if not re.fullmatch(r"[0-9a-f]{32}", service.invocation_id):
+        return None
+    causes = (
+        r"^CPU temperature ([0-9.]+) °C reached the safety limit$"
+        r"|^Insufficient RAM: [0-9]+ MiB available, [0-9]+ MiB reserved, [0-9.]+ MiB to load$"
+        r"|^Cannot verify CPU temperature$"
+        r"|^llama-server exited with status -?[0-9]+$"
+    )
+    args = [
+        "journalctl",
+        "--user",
+        "--boot",
+        "--no-pager",
+        "--output=cat",
+        "-n",
+        "1",
+        "--grep",
+        causes,
+        f"_SYSTEMD_USER_UNIT={UNIT}",
+        f"_SYSTEMD_INVOCATION_ID={service.invocation_id}",
+        f"_PID={service.pid}",
+    ]
+    for attempt in range(2):
+        # The socket can close before the supervisor's exit reaches the journal.
+        if attempt:
+            time.sleep(0.2)
+        try:
+            reason = _run(args, timeout=1).strip()
+        except RuntimeError:
+            continue  # journalctl exits with status 1 if the match is absent.
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        match = re.fullmatch(causes, reason)
+        if match:
+            if temperature := match[1]:
+                limit = service.settings["safety"]["max_temperature"]
+                return f"Model stopped because the CPU reached {temperature} °C (limit {limit:g} °C)."
+            return f"Model stopped ({reason})."
+    return None
 
 
 def _ready_pid(service: Service, settings: dict) -> int:
