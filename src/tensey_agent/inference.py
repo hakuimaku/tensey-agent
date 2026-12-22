@@ -81,10 +81,11 @@ def ask(
     emit: Callable[[str, str], None],
     *,
     conversation_id: int | None = None,
+    control=None,
 ) -> dict:
     if not prompt.strip():
         raise ValueError("Prompt must not be empty")
-    with runtime.inference_session() as (config, service, pid):
+    with runtime.inference_session(control) as (config, service, pid):
         settings = config["runtime"]
         timeout = settings["request_timeout"]
         client = Client(pid, settings["port"], timeout)
@@ -147,7 +148,11 @@ def ask(
                 reason, usage = client.stream(
                     body, collect if conversation_id is not None else emit
                 )
+            if control is not None:
+                control.finish(check_cancelled=True)
         except BaseException as error:
+            if control is not None:
+                control.finish()
             if submitted:
                 try:
                     _release(client, service)

@@ -269,19 +269,21 @@ class InferenceTests(unittest.TestCase):
         stop.assert_not_called()
 
     def test_cancellation_survives_unit_collection(self):
-        for result in ("not-found\n", "loaded\n"):
+        for result in (
+            {"LoadState": "not-found"},
+            {"LoadState": "loaded", "InvocationID": "other"},
+        ):
             self.client.slot.side_effect = [(False, 4096), OSError("no slot response")]
             self.client.stream.side_effect = KeyboardInterrupt
             with (
                 self.subTest(result=result),
                 patch.object(runtime, "_service", return_value=self.service),
-                patch.object(
-                    runtime, "_run", side_effect=[RuntimeError("Unit not loaded"), result]
-                ) as run,
+                patch.object(runtime.os, "pidfd_open", side_effect=ProcessLookupError),
+                patch.object(runtime, "_unit", return_value=result) as unit,
                 self.assertRaises(KeyboardInterrupt),
             ):
                 inference.ask("hello", Mock())
-            self.assertEqual(run.call_count, 2)
+            unit.assert_called_once()
 
     def test_backend_error_survives_failed_cleanup(self):
         self.client.slot.side_effect = [(False, 4096), OSError("no slot response")]

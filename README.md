@@ -153,7 +153,8 @@ within the overall token limit.
 
 Use a running systemd user manager with cgroup v2 memory controls,
 `$XDG_RUNTIME_DIR` and readable CPU hwmon sensors (coretemp, k10temp or
-zenpower). Tested with llama.cpp b12005 on CPU. GPU layers require a build
+zenpower). Verified Stop uses Linux process descriptors (kernel 5.3 or newer).
+Tested with llama.cpp b12005 on CPU. GPU layers require a build
 with an offload device.
 
 ```sh
@@ -162,6 +163,7 @@ tensey-agent start
 tensey-agent status
 tensey-agent restart
 tensey-agent stop
+tensey-agent thermal status --json
 ```
 
 `doctor` checks the GGUF header, executable, resources and port. `start`
@@ -194,10 +196,22 @@ critical alarm is reported immediately and prompts the user to stop the model.
 Thermal warnings allow the server to continue running.
 
 Read thermal transitions and runtime failures with
-`journalctl --user -u tensey-agent.service`. The supervisor also updates an
-internal snapshot at `$XDG_RUNTIME_DIR/tensey-agent/thermal.json` with its
-runtime token, timestamp, CPU channels and peak. The file can outlive the
-supervisor, so its contents alone cannot establish the state of a running model.
+`journalctl --user -u tensey-agent.service`. `thermal status --json` reports
+the live runtime's verified sample, peak, warning threshold, duration and
+sensor source. It works during inference and reports `unknown` when data is
+stale or unavailable. Use `ask --jsonl --thermal-events` to receive thermal
+transitions in a stream. The [integration protocol](PROTOCOL.md) describes
+the status fields and event ordering.
+
+Interactive `ask` prints thermal warnings on stderr. To stop during a
+request, type `stop` followed by Enter on its foreground controlling
+terminal, or run `tensey-agent stop` from another terminal. The latter also
+works for an idle model. Stop cancels the active CLI request, waits for slot
+cleanup and lifecycle lock release, then stops the same managed runtime.
+If the runtime changed or shutdown cannot be confirmed, Stop reports the
+failure. Unfinished turns are discarded. With piped input, the CLI reads the
+prompt through EOF before accepting commands from the controlling terminal.
+Without a terminal, run `tensey-agent stop` separately.
 
 Run tests after installation with `python -m unittest discover -s tests`.
 
