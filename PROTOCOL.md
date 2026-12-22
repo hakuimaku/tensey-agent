@@ -184,6 +184,39 @@ the tokenizer. The client can retry a temporary preflight failure until expiry.
 SIGINT, SIGTERM and SIGHUP cancel confirmation until the commit boundary. If
 commit wins, the result reports `committed`.
 
+### Shared memory UI
+
+Load notes with `memory list --json` and capacity with `memory status --json`.
+Use `budget_tokens` as the capacity limit. When token counts are available,
+show `used_tokens` against that limit, label any `over_budget_tokens`, and
+show `remaining_tokens` where the user can add or edit a note. When `status`
+is `unavailable`, keep the entry count and the limit visible and show the
+reason in place of a numeric reading. A stopped model leaves manual memory
+management available. Opening the memory screen requires no model start.
+
+Use `enabled` to show whether chat can include the profile. Manual edits can
+leave the profile over budget. In that state, let the user review their notes
+and explain that the full profile can be skipped in chat. Refresh the notes
+and reference capacity after a successful mutation. Refresh capacity after
+changes to memory settings or the system prompt, and when the runtime starts,
+stops, or is restarted with a different model or template. If a capacity
+refresh returns `busy`, retry after the active request ends.
+
+For the current reply, show `done.memory.status` and its `used_tokens` as
+request metadata. `used` confirms what was sent to the model. The model's
+answer determines whether it used a fact correctly. The reference capacity
+shown in Settings comes from `memory status` even when the latest reply
+reports a different token count or `insufficient_context`.
+
+Offer `--propose-memory` on turns where the user requests a memory change.
+Show the `before` and `after` fields as plain text with the operation and
+projected token count. Send confirm or reject only in response to a user
+choice. Refresh on `committed`, and dismiss the preview on `rejected` or
+`not_found`. On `revision_conflict`, reload the profile. A changed profile
+requires a new proposal. If confirmation ends before its JSON result is
+received, treat the outcome as unknown and refresh the stored notes and
+capacity before offering another action.
+
 ## Configuration
 
 Use `tensey-agent config schema` to enumerate `data.fields[section][key]`.
