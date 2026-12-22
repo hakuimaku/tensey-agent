@@ -180,11 +180,24 @@ to two seconds for `/slots` to report idle. If it cannot confirm release, it
 stops the service only if the original managed instance still owns it.
 
 Startup requires available RAM above the configured reserve plus the GGUF
-size. The service caps memory at the available RAM minus the reserve and
-disables swap for its cgroup. A supervisor checks available RAM and CPU
-temperature throughout startup and operation. A breached threshold or
-unreadable sensor stops the service. Inspect failures with
-`journalctl --user -u tensey-agent.service`.
+size and at least one readable CPU temperature. The service caps memory at
+the available RAM minus the reserve and disables swap for its cgroup. The
+supervisor stops the service if available RAM drops to the reserve.
+
+`safety.max_temperature` is the CPU warning threshold (82 °C by default).
+The supervisor samples CPU hwmon channels every 250 ms. A reading at or above
+the threshold records the peak and becomes a warning after
+`safety.temperature_warning_seconds` (3 seconds by default) of consecutive
+high readings. The warning clears after the same time at least 2 °C below
+the threshold. Missing temperature readings are reported as unknown. A driver
+critical alarm is reported immediately and prompts the user to stop the model.
+Thermal warnings allow the server to continue running.
+
+Read thermal transitions and runtime failures with
+`journalctl --user -u tensey-agent.service`. The supervisor also updates an
+internal snapshot at `$XDG_RUNTIME_DIR/tensey-agent/thermal.json` with its
+runtime token, timestamp, CPU channels and peak. The file can outlive the
+supervisor, so its contents alone cannot establish the state of a running model.
 
 Run tests after installation with `python -m unittest discover -s tests`.
 

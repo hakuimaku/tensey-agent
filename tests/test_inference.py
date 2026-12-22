@@ -296,7 +296,7 @@ class InferenceTests(unittest.TestCase):
 
     def test_confirmed_runtime_failure_reaches_the_chat_error(self):
         self.client.stream.side_effect = BackendError("Incomplete chat stream")
-        reason = "Model stopped because the CPU reached 89.0 °C (limit 82 °C)."
+        reason = "Model stopped (llama-server exited with status 1)."
         with (
             patch.object(runtime, "failure_reason", return_value=reason) as lookup,
             self.assertRaises(BackendError) as raised,

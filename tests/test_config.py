@@ -104,6 +104,7 @@ class ConfigTests(unittest.TestCase):
             "history.enabled = 1",
             "memory.max_context_tokens = -5",
             "safety.min_available_ram_mb = 0",
+            "safety.temperature_warning_seconds = 0",
         ):
             with self.subTest(text=text):
                 self.write_config(text)

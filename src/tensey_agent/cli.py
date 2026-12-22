@@ -106,9 +106,11 @@ def _print_result(args: argparse.Namespace, data: dict) -> None:
         if state == "ready":
             state = f"ready: {data['model_path']} (PID {data['pid']}, {data['host']}:{data['port']})"
         if args.command == "doctor":
+            temperature = data["cpu_temperature_c"]
+            thermal = f"{temperature:.1f} °C" if temperature is not None else "unknown"
             print(
                 f"OK: {data['server_bin']}, {data['model_path']}, {data['available_ram_mb']} MiB available, "
-                f"CPU {data['cpu_temperature_c']:.1f} °C, {state}"
+                f"CPU {thermal}, {state}"
             )
         else:
             print(state)

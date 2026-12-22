@@ -1,4 +1,6 @@
 import fcntl
+import io
+import json
 import os
 import socket
 import struct
@@ -7,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
-from tensey_agent import runtime
+from tensey_agent import runtime, thermal
 from tensey_agent.config import load_config
 
 
@@ -39,13 +41,13 @@ class RuntimeTests(unittest.TestCase):
                 "_run",
                 side_effect=[
                     RuntimeError("journalctl exited 1"),
-                    "CPU temperature 89.0 °C reached the safety limit\n",
+                    "Insufficient RAM: 3000 MiB available, 3072 MiB reserved, 0.0 MiB to load\n",
                 ],
             ) as journal,
         ):
             self.assertEqual(
                 runtime.failure_reason(service),
-                "Model stopped because the CPU reached 89.0 °C (limit 82 °C).",
+                "Model stopped (Insufficient RAM: 3000 MiB available, 3072 MiB reserved, 0.0 MiB to load).",
             )
         self.assertEqual(journal.call_count, 2)
         args = journal.call_args.args[0]
@@ -124,43 +126,86 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "restart required"):
             runtime._status(service, runtime._settings(self.config))
 
-    def test_hardware_reserve_and_temperature(self):
-        sensor = self.root / "hwmon0"
-        sensor.mkdir()
-        (sensor / "name").write_text("coretemp")
+    def test_ram_reserve_includes_weights(self):
         memory = self.root / "meminfo"
         memory.write_text(f"MemAvailable: {4096 * 1024} kB\n")
-        self.enterContext(patch.object(runtime, "HWMON", self.root))
         self.enterContext(patch.object(runtime, "MEMINFO", memory))
         safety = self.config["safety"]
-        with self.assertRaisesRegex(RuntimeError, "Cannot verify"):
-            runtime._hardware(safety)
-        (sensor / "temp1_input").write_text("51000")
-        self.assertEqual(runtime._hardware(safety), (4096, 51))
+        self.assertEqual(runtime._check_ram(safety), 4096)
         with self.assertRaisesRegex(RuntimeError, "RAM"):
-            runtime._hardware(safety, 1024 * runtime.MIB)
-        (sensor / "temp2_input").write_text("82000")
-        with self.assertRaisesRegex(RuntimeError, "temperature"):
-            runtime._hardware(safety)
+            runtime._check_ram(safety, 1024 * runtime.MIB)
 
-    def test_guard_stops_and_reaps_running_child(self):
+    def prepare_supervisor(self, readings):
         group = self.root / runtime.UNIT
         group.mkdir()
         (group / "memory.max").write_text("1024")
         (group / "memory.swap.max").write_text("0")
-        child = Mock()
-        child.poll.return_value = None
         self.enterContext(patch.dict(os.environ, {"NOTIFY_SOCKET": "test"}))
         self.enterContext(patch.object(runtime, "_cgroup", return_value=group))
         self.enterContext(patch.object(runtime, "_check_port"))
-        self.enterContext(patch.object(runtime.subprocess, "Popen", return_value=child))
-        self.enterContext(
-            patch.object(runtime, "_hardware", side_effect=[None, RuntimeError("hot")])
+        self.enterContext(patch.object(runtime, "_healthy", return_value=False))
+        self.enterContext(patch.object(runtime.time, "sleep"))
+        self.enterContext(patch.object(thermal.sys, "stderr", io.StringIO()))
+        return self.enterContext(
+            patch.object(thermal, "read_cpu_sensors", side_effect=readings)
         )
-        with self.assertRaisesRegex(RuntimeError, "hot"):
-            runtime._supervise(runtime._settings(self.config), 1024)
+
+    def test_invalid_startup_temperature_blocks_launch(self):
+        self.prepare_supervisor([[]])
+        with (
+            patch.object(runtime, "_check_ram"),
+            patch.object(runtime.subprocess, "Popen") as popen,
+            self.assertRaisesRegex(RuntimeError, "Cannot verify CPU temperature"),
+        ):
+            runtime._supervise(runtime._settings(self.config), 1024, "run")
+        popen.assert_not_called()
+
+    def test_hot_and_missing_readings_allow_running_until_ram_guard_stops_child(self):
+        hot = thermal.Sensor(
+            "coretemp", "hwmon0", "temp1_input", "Package id 0", 84, False
+        )
+        read = self.prepare_supervisor([[hot]] * 13 + [[]])
+        child = Mock()
+        child.poll.return_value = None
+        with (
+            patch.object(runtime.subprocess, "Popen", return_value=child),
+            patch.object(runtime, "_healthy", return_value=True),
+            patch.object(runtime.socket, "socket") as notify_socket,
+            patch.object(thermal, "time", wraps=thermal.time) as sample_clock,
+            patch.object(
+                runtime, "_check_ram", side_effect=[None] * 14 + [RuntimeError("RAM")]
+            ),
+            self.assertRaisesRegex(RuntimeError, "^RAM$"),
+        ):
+            sample_clock.monotonic.side_effect = [i / 4 for i in range(14)]
+            runtime._supervise(runtime._settings(self.config), 1024, "run")
+        self.assertEqual(read.call_count, 14)
+        notify_socket.return_value.__enter__.return_value.sendto.assert_called_once_with(
+            b"READY=1", "test"
+        )
+        self.assertIn("state=warning", thermal.sys.stderr.getvalue())
         child.kill.assert_called_once()
         child.wait.assert_called_once()
+        data = json.loads((self.root / "tensey-agent" / "thermal.json").read_text())
+        self.assertEqual(data["state"], "unknown")
+        self.assertEqual(data["runtime_token"], "run")
+        self.assertEqual(data["peak_c"], 84)
+        self.assertIsNone(data["temperature_c"])
+
+    def test_doctor_reports_missing_temperature(self):
+        with (
+            patch.object(runtime, "_service", return_value=None),
+            patch.object(runtime, "load_config", return_value=self.config),
+            patch.object(
+                runtime,
+                "_run",
+                return_value="--model --host --port --cors-origins --parallel",
+            ),
+            patch.object(runtime, "_check_port"),
+            patch.object(runtime, "_check_ram", return_value=4096),
+            patch.object(thermal, "read_cpu_sensors", return_value=[]),
+        ):
+            self.assertIsNone(runtime.manage("doctor")["cpu_temperature_c"])
 
     def test_foreign_listener_is_not_healthy(self):
         with socket.socket() as listener:

@@ -19,6 +19,7 @@ from typing import NamedTuple
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tensey_agent import thermal
 from tensey_agent.config import load_config, xdg_paths
 from tensey_agent.protocol import AgentError, RuntimeSetupError
 
@@ -26,7 +27,6 @@ COMMANDS = ("doctor", "start", "stop", "restart", "status")
 UNIT = "tensey-agent.service"
 HOST = "127.0.0.1"
 MIB = 1024 * 1024
-HWMON = Path("/sys/class/hwmon")
 MEMINFO = Path("/proc/meminfo")
 SUPERVISOR = ["-I", "-B", str(Path(__file__).resolve())]
 
@@ -130,7 +130,7 @@ def _server_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("LLAMA_ARG_")}
 
 
-def _hardware(safety: dict, model_bytes: int = 0) -> tuple[int, float]:
+def _check_ram(safety: dict, model_bytes: int = 0) -> int:
     available = next(
         (
             int(line.split()[1]) // 1024
@@ -145,23 +145,7 @@ def _hardware(safety: dict, model_bytes: int = 0) -> tuple[int, float]:
             f"Insufficient RAM: {available} MiB available, {reserve} MiB reserved, "
             f"{model_bytes / MIB:.1f} MiB to load"
         )
-    readings = []
-    for device in HWMON.glob("hwmon*"):
-        name = device / "name"
-        if name.is_file() and name.read_text().strip() in {
-            "coretemp",
-            "k10temp",
-            "zenpower",
-        }:
-            readings.extend(
-                int(p.read_text()) / 1000 for p in device.glob("temp*_input")
-            )
-    if not readings or max(readings) <= 0:
-        raise RuntimeError("Cannot verify CPU temperature")
-    hottest = max(readings)
-    if hottest >= safety["max_temperature"]:
-        raise RuntimeError(f"CPU temperature {hottest:.1f} °C reached the safety limit")
-    return available, hottest
+    return available
 
 
 def _check_port(port: int) -> None:
@@ -213,7 +197,7 @@ def _cgroup(pid: int | str) -> Path:
     raise RuntimeError("A unified cgroup v2 hierarchy is required")
 
 
-def _supervise(settings: dict, limit: int) -> None:
+def _supervise(settings: dict, limit: int, token: str) -> None:
     group = _cgroup("self")
     if (
         group.name != UNIT
@@ -222,7 +206,12 @@ def _supervise(settings: dict, limit: int) -> None:
     ):
         raise RuntimeError("Cannot verify the service RAM and swap limits")
     runtime = settings["runtime"]
-    _hardware(settings["safety"], settings["weights"]["size"])
+    _check_ram(settings["safety"], settings["weights"]["size"])
+    monitor = thermal.Monitor(settings["safety"], _runtime_directory(), token)
+    readings = thermal.read_cpu_sensors()
+    monitor.publish(readings)
+    if thermal.hottest_sensor(readings) is None:
+        raise RuntimeError("Cannot verify CPU temperature")
     _check_port(runtime["port"])
     deadline = time.monotonic() + runtime["startup_timeout"]
     notify = os.environ.pop("NOTIFY_SOCKET")
@@ -230,7 +219,8 @@ def _supervise(settings: dict, limit: int) -> None:
     child = subprocess.Popen(_command(settings), env=_server_env())
     try:
         while child.poll() is None:
-            _hardware(settings["safety"])
+            _check_ram(settings["safety"])
+            monitor.publish(thermal.read_cpu_sensors())
             if not ready:
                 if time.monotonic() >= deadline:
                     raise RuntimeError("llama-server startup timed out")
@@ -240,7 +230,7 @@ def _supervise(settings: dict, limit: int) -> None:
                             notify = "\0" + notify[1:]
                         sock.sendto(b"READY=1", notify)
                     ready = True
-            time.sleep(0.25)
+            time.sleep(thermal.SAMPLE_INTERVAL)
         raise RuntimeError(f"llama-server exited with status {child.returncode}")
     finally:
         child.kill()
@@ -302,9 +292,7 @@ def failure_reason(service: Service) -> str | None:
     if not re.fullmatch(r"[0-9a-f]{32}", service.invocation_id):
         return None
     causes = (
-        r"^CPU temperature ([0-9.]+) °C reached the safety limit$"
-        r"|^Insufficient RAM: [0-9]+ MiB available, [0-9]+ MiB reserved, [0-9.]+ MiB to load$"
-        r"|^Cannot verify CPU temperature$"
+        r"^Insufficient RAM: [0-9]+ MiB available, [0-9]+ MiB reserved, [0-9.]+ MiB to load$"
         r"|^llama-server exited with status -?[0-9]+$"
     )
     args = [
@@ -331,11 +319,7 @@ def failure_reason(service: Service) -> str | None:
             continue  # journalctl exits with status 1 if the match is absent.
         except (OSError, subprocess.TimeoutExpired):
             return None
-        match = re.fullmatch(causes, reason)
-        if match:
-            if temperature := match[1]:
-                limit = service.settings["safety"]["max_temperature"]
-                return f"Model stopped because the CPU reached {temperature} °C (limit {limit:g} °C)."
+        if re.fullmatch(causes, reason):
             return f"Model stopped ({reason})."
     return None
 
@@ -398,6 +382,7 @@ def _launch(settings: dict, limit: int) -> dict:
         "--expand-environment=no",
         f"--unit={UNIT}",
         f"--description=Tensey Agent {token}",
+        f"--setenv=XDG_RUNTIME_DIR={_runtime_directory().parent}",
         f"--property=MemoryMax={limit}",
         "--property=MemorySwapMax=0",
         "--property=KillMode=control-group",
@@ -463,27 +448,27 @@ def _manage(action: str) -> dict:
             _check_port(runtime["port"])
         _stop()
         service = None
-    available, temp = _hardware(
+    available = _check_ram(
         settings["safety"], 0 if service else settings["weights"]["size"]
     )
     if not service:
         _check_port(runtime["port"])
     if action == "doctor":
         state = _status(service, settings) if service else {"state": "stopped"}
+        sensor = thermal.hottest_sensor(thermal.read_cpu_sensors())
         return {
             **state,
             "server_bin": binary,
             "model_path": settings["model"],
             "available_ram_mb": available,
-            "cpu_temperature_c": temp,
+            "cpu_temperature_c": sensor.temperature_c if sensor else None,
         }
     return _launch(
         settings, (available - settings["safety"]["min_available_ram_mb"]) * MIB
     )
 
 
-@contextmanager
-def _locked():
+def _runtime_directory() -> Path:
     directory = xdg_paths().runtime_dir
     if directory is None:
         raise RuntimeError("Set an absolute XDG_RUNTIME_DIR")
@@ -494,6 +479,12 @@ def _locked():
         or directory.stat().st_mode & 0o077
     ):
         raise RuntimeError(f"Unsafe runtime directory: {directory}")
+    return directory
+
+
+@contextmanager
+def _locked():
+    directory = _runtime_directory()
     with (directory / "runtime.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -544,6 +535,6 @@ def stop_if_current(service: Service) -> None:
 
 if __name__ == "__main__":
     try:
-        _supervise(json.loads(sys.argv[3]), int(sys.argv[2]))
+        _supervise(json.loads(sys.argv[3]), int(sys.argv[2]), sys.argv[1])
     except (OSError, RuntimeError, ValueError) as error:
         sys.exit(str(error))

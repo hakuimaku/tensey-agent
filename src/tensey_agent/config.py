@@ -69,7 +69,8 @@ _DESCRIPTIONS = {
     "history.max_context_tokens": "Maximum additional tokens for complete conversation turns.",
     "memory.enabled": "Include the shared profile in requests when it fits.",
     "memory.max_context_tokens": "Maximum additional tokens for the entire shared profile.",
-    "safety.max_temperature": "CPU temperature in degrees Celsius at which the server stops.",
+    "safety.max_temperature": "CPU temperature warning threshold in degrees Celsius.",
+    "safety.temperature_warning_seconds": "Seconds at or above the threshold before warning, and below the recovery margin before clearing it.",
     "safety.min_available_ram_mb": "Available system RAM to keep in reserve, in MiB.",
 }
 

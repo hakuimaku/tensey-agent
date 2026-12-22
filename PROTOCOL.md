@@ -25,7 +25,7 @@ Use `error.code` for decisions. The message is for display and can change.
 | Command with `--json` | Successful `data` |
 | --- | --- |
 | `status`, `start`, `restart`, `stop` | `{"state":"stopped"}` or `{"state":"ready","pid":123,"model_path":"/models/chat.gguf","host":"127.0.0.1","port":8090}` |
-| `doctor` | Same state fields plus `model_path`, `server_bin`, `available_ram_mb` (MiB) and `cpu_temperature_c` |
+| `doctor` | Same state fields plus `model_path`, `server_bin`, `available_ram_mb` (MiB) and `cpu_temperature_c` (null when no valid CPU sample is available) |
 | `--check-config` | `{"valid":true}` |
 | `conversation create`, `memory add TEXT` | `{"id":1}` |
 | `conversation list` | `{"conversations":[{"id":1,"name":"Untitled"}]}` |
@@ -89,8 +89,8 @@ or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
   Clients may keep partial cancelled output visible in the current view as
   incomplete. Only a successful terminal event can confirm saved history.
 - If the model stops during a request, a `backend_error` can include a
-  confirmed stop reason from the supervisor's journal, such as the measured
-  CPU temperature and configured limit.
+  confirmed stop reason from the supervisor's journal, such as insufficient
+  RAM or llama-server exiting. Thermal warnings are logged by the supervisor.
 
 Examples of alternative terminal events follow.
 

@@ -39,4 +39,5 @@ max_context_tokens = 512
 
 [safety]
 max_temperature = 82
+temperature_warning_seconds = 3
 min_available_ram_mb = 3072

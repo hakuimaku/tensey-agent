@@ -99,7 +99,7 @@ class ProtocolTests(unittest.TestCase):
         preview = self.cli("config", "validate", "--stdin", body=request)
         self.assertFalse(self.path.exists())
         self.assertEqual(preview["values"], changes)
-        self.assertEqual(len(preview["changed"]), 28)
+        self.assertEqual(len(preview["changed"]), 29)
         self.assertEqual(set(preview["restart_fields"]), expected_restart)
         self.assertTrue(preview["restart_required"])
         saved = self.cli("config", "set", "--stdin", body=request)
