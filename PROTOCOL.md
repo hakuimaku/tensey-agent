@@ -69,7 +69,9 @@ or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
   the output hit a limit. Usage or individual counts can be null when
   unavailable. Only `history_saved: true` confirms a committed turn.
 - Send SIGINT, SIGTERM or SIGHUP to the CLI to cancel. Keep reading stdout
-  until exit. Discard partial responses on `cancelled` or `error`.
+  until exit. A `cancelled` or `error` terminal event has `history_saved: false`.
+  Clients may keep partial cancelled output visible in the current view as
+  incomplete. Only a successful terminal event can confirm saved history.
 
 Examples of alternative terminal events follow.
 

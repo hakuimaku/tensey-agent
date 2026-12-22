@@ -5,7 +5,7 @@ import struct
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from tensey_agent import runtime
 from tensey_agent.config import load_config
@@ -193,6 +193,69 @@ class RuntimeTests(unittest.TestCase):
         ):
             runtime._launch(settings, 1024)
         stop.assert_not_called()
+
+    def test_startup_failure_survives_unit_collection(self):
+        settings = runtime._settings(self.config)
+        for result in ("not-found\n", "loaded\n", RuntimeError("manager unavailable")):
+            with (
+                self.subTest(result=result),
+                patch.object(runtime.uuid, "uuid4", return_value=Mock(hex="run")),
+                patch.object(
+                    runtime,
+                    "_service",
+                    return_value=runtime.Service(42, "run", settings),
+                ),
+                patch.object(
+                    runtime,
+                    "_run",
+                    side_effect=[
+                        RuntimeError("backend failed to become ready"),
+                        RuntimeError("Unit not loaded"),
+                        result,
+                    ],
+                ) as run,
+                self.assertRaisesRegex(
+                    RuntimeError, "Startup failed: backend failed to become ready"
+                ),
+            ):
+                runtime._launch(settings, 1024)
+            self.assertEqual(run.call_count, 3)
+
+    def test_stop_succeeds_if_unit_collected_after_ownership_check(self):
+        with (
+            patch.object(
+                runtime, "_service", return_value=runtime.Service(42, "run", {})
+            ),
+            patch.object(
+                runtime,
+                "_run",
+                side_effect=[RuntimeError("Unit not loaded"), "not-found\n"],
+            ) as run,
+        ):
+            self.assertEqual(runtime.manage("stop"), {"state": "stopped"})
+        self.assertEqual(
+            run.call_args_list,
+            [
+                call(["systemctl", "--user", "stop", runtime.UNIT], timeout=8),
+                call(
+                    [
+                        "systemctl", "--user", "show", runtime.UNIT,
+                        "--property=LoadState", "--value",
+                    ]
+                ),
+            ],
+        )
+
+    def test_stop_preserves_failure_unless_unit_is_confirmed_missing(self):
+        for result in ("loaded\n", RuntimeError("manager unavailable")):
+            with (
+                self.subTest(result=result),
+                patch.object(
+                    runtime, "_run", side_effect=[RuntimeError("stop failed"), result]
+                ),
+                self.assertRaisesRegex(RuntimeError, "^stop failed$"),
+            ):
+                runtime._stop()
 
     def test_stop_independent_of_config(self):
         with (

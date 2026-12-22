@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import NamedTuple
 
@@ -329,7 +329,17 @@ def _status(service: Service, settings: dict) -> dict:
 
 
 def _stop() -> None:
-    _run(["systemctl", "--user", "stop", UNIT], timeout=8)
+    try:
+        _run(["systemctl", "--user", "stop", UNIT], timeout=8)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        # A transient unit can be collected after the ownership check.
+        with suppress(OSError, RuntimeError, subprocess.TimeoutExpired):
+            state = _run(
+                ["systemctl", "--user", "show", UNIT, "--property=LoadState", "--value"]
+            )
+            if state.strip() == "not-found":
+                return
+        raise
 
 
 def _launch(settings: dict, limit: int) -> dict:
@@ -362,9 +372,12 @@ def _launch(settings: dict, limit: int) -> dict:
             raise RuntimeError("Lost ownership during startup")
         return _status(service, _settings(load_config()))
     except (Exception, KeyboardInterrupt) as error:
-        service = _service()
-        if service and service.token == token:
-            _stop()
+        try:
+            service = _service()
+            if service and service.token == token:
+                _stop()
+        except Exception as cleanup_error:
+            error.add_note(f"Startup cleanup failed: {cleanup_error}")
         if isinstance(error, KeyboardInterrupt):
             raise
         reason = str(error).partition("\n")[0].rstrip(".") or "interrupted"

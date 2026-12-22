@@ -107,10 +107,13 @@ def ask(
                 reason, usage = client.stream(
                     body, collect if conversation_id is not None else emit
                 )
-                submitted = False
-        finally:
+        except BaseException as error:
             if submitted:
-                _release(client, service)
+                try:
+                    _release(client, service)
+                except Exception as cleanup_error:
+                    error.add_note(f"Inference cleanup failed: {cleanup_error}")
+            raise
         if header and reason == "stop":
             # Without a newline the prefix could itself be the entire answer.
             pending, header = header, None
