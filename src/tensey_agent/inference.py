@@ -153,6 +153,10 @@ def ask(
                     _release(client, service)
                 except Exception as cleanup_error:
                     error.add_note(f"Inference cleanup failed: {cleanup_error}")
+                if isinstance(error, BackendError):
+                    cause = runtime.failure_reason(service)
+                    if cause:
+                        raise BackendError(cause) from error
             raise
         if header and reason == "stop":
             # Without a newline the prefix could itself be the entire answer.

@@ -88,6 +88,9 @@ or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
   until exit. A `cancelled` or `error` terminal event has `history_saved: false`.
   Clients may keep partial cancelled output visible in the current view as
   incomplete. Only a successful terminal event can confirm saved history.
+- If the model stops during a request, a `backend_error` can include a
+  confirmed stop reason from the supervisor's journal, such as the measured
+  CPU temperature and configured limit.
 
 Examples of alternative terminal events follow.
 
