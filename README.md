@@ -86,21 +86,30 @@ own title. A manual rename during generation also takes precedence.
 note=$(tensey-agent memory add "I use Arch Linux")
 tensey-agent memory list
 tensey-agent memory edit "$note" "I use Arch Linux on Orion"
+tensey-agent memory status
 tensey-agent ask "Which Linux distribution do I use?"
 tensey-agent memory delete "$note"
 ```
 
-Notes are entered manually and shared across conversations, including prompts
-without a conversation ID. Matching scans notes for words in the prompt,
-ignoring case, accents and common English and Vietnamese words. More matching
-words rank first, followed by the fraction of the note matched and the newer
-ID. There is no translation or semantic search.
+Manually entered notes form a shared profile across conversations, including
+standalone prompts. The model receives the entire profile as reference data
+when it fits within `memory.max_context_tokens` (512 by default) and the
+available context. If either limit is exceeded, the request proceeds without
+the profile and reports the reason. Keep notes short and relevant to requests
+where you want the model to use them.
+
+`memory status` reports the profile's token capacity using a fixed reference
+request and the running model's chat template. It reports an unavailable count
+when the tokenizer cannot be reached. The command never starts the runtime.
+Add, edit and delete work offline, including when the profile exceeds its
+token budget. `ask --jsonl` reports whether the profile was included and its
+actual cost on that request, which can differ from the reference count.
 
 The two SQLite files, `history.sqlite3` and `memory.sqlite3`, contain plain
 text under `$XDG_STATE_HOME/tensey-agent` (default
 `~/.local/state/tensey-agent`). Deleting a conversation removes its turns
 and leaves notes intact. With `history.enabled = false`, `ask` rejects
-`--conversation`. With `memory.enabled = false`, it skips note retrieval.
+`--conversation`. With `memory.enabled = false`, it omits the profile.
 Management commands remain available in both cases.
 
 ## Configuration
@@ -126,11 +135,11 @@ The client sends the same messages and sampling options to the backend's
 `/v1/chat/completions/input_tokens` and `/v1/chat/completions` endpoints.
 It reserves `max_tokens` for output and counts the system prompt and current
 user message first. If these alone exceed `runtime.ctx_size`, the request
-fails without truncation. Whole turns are added newest first up to
-`history.max_context_tokens`, then relevant notes up to
-`memory.max_context_tokens`. Both limits include the extra tokens measured
-after template expansion. The final message order is system prompt with
-notes, history in chronological order, then the unchanged user prompt.
+fails without truncation. The whole profile is considered before history.
+Whole turns are then added newest first up to `history.max_context_tokens`
+and the remaining context. Both limits include the extra tokens measured
+after template expansion. The final message order is system prompt with the
+profile, history in chronological order, then the unchanged user prompt.
 Context shifting is disabled.
 
 In `[runtime]`, an empty `chat_template` uses the GGUF template. You can

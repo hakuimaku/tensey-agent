@@ -212,6 +212,20 @@ class ProtocolTests(unittest.TestCase):
             [{"id": int(mid), "content": "B\nC"}],
         )
         self.assertTrue(self.cli("memory", "delete", mid, "--json")["deleted"])
+        capacity = self.cli("memory", "status", "--json")
+        self.assertEqual(
+            capacity,
+            {
+                "enabled": True,
+                "status": "ready",
+                "entries": 0,
+                "budget_tokens": 512,
+                "used_tokens": 0,
+                "remaining_tokens": 512,
+                "over_budget_tokens": 0,
+                "reason": None,
+            },
+        )
         self.assertEqual(
             self.cli("conversation", "show", cid, "--json", code=3), "not_found"
         )
@@ -221,6 +235,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_stream_success_and_failure_after_partial_output(self):
         usage = {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}
+        memory = {"status": "over_budget", "budget_tokens": 512, "used_tokens": 0}
         for fail in (False, True):
 
             def stream(prompt, emit, *, conversation_id, failed=fail):
@@ -229,7 +244,12 @@ class ProtocolTests(unittest.TestCase):
                 emit("content", " Chào\n")
                 if failed:
                     raise BackendError("disconnected")
-                return {"usage": usage, "history_saved": True, "finish_reason": "stop"}
+                return {
+                    "usage": usage,
+                    "history_saved": True,
+                    "finish_reason": "stop",
+                    "memory": memory,
+                }
 
             argv = ["tensey-agent", "ask", "--jsonl", "--conversation", "8", "hello"]
             with (
@@ -264,6 +284,7 @@ class ProtocolTests(unittest.TestCase):
                             "finish_reason": "stop",
                             "usage": usage,
                             "history_saved": True,
+                            "memory": memory,
                         },
                     )
 

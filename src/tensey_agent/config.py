@@ -67,8 +67,8 @@ _DESCRIPTIONS = {
     "prompt.system": "System instruction for each request. Empty omits it.",
     "history.enabled": "Allow reading and saving turns with --conversation.",
     "history.max_context_tokens": "Maximum additional tokens for complete conversation turns.",
-    "memory.enabled": "Include relevant saved notes in requests.",
-    "memory.max_context_tokens": "Maximum additional tokens for saved notes.",
+    "memory.enabled": "Include the shared profile in requests when it fits.",
+    "memory.max_context_tokens": "Maximum additional tokens for the entire shared profile.",
     "safety.max_temperature": "CPU temperature in degrees Celsius at which the server stops.",
     "safety.min_available_ram_mb": "Available system RAM to keep in reserve, in MiB.",
 }

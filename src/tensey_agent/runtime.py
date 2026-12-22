@@ -466,6 +466,14 @@ def manage(action: str) -> dict:
 
 
 @contextmanager
+def tokenizer_session(config: dict):
+    """Use the configured tokenizer only if its runtime is already running."""
+    with _locked():
+        service = _service()
+        yield _ready_pid(service, _settings(config)) if service else None
+
+
+@contextmanager
 def inference_session():
     """Keep lifecycle operations and other requests out until the slot is released."""
     with _locked():
