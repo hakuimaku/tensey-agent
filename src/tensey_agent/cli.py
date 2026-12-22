@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from . import __version__, config, protocol, storage
-from .inference import ask
+from .inference import ask, memory_status
 from .runtime import COMMANDS, manage
 
 
@@ -38,6 +38,13 @@ def _ask(args: argparse.Namespace) -> None:
     result = ask(prompt, emit, conversation_id=args.conversation)
     if args.jsonl:
         protocol.send(event="done", **result)
+    elif result["memory"]["status"] in (
+        "over_budget",
+        "insufficient_context",
+        "unavailable",
+    ):
+        reason = result["memory"]["status"].replace("_", " ")
+        print(f"Shared memory skipped ({reason}).", file=sys.stderr)
 
 
 def _identifier(text: str) -> int:
@@ -74,6 +81,8 @@ def _records(args: argparse.Namespace) -> dict:
             raise ValueError("Unknown conversation action")
         storage.delete_conversation(args.id)
     else:
+        if args.action == "status":
+            return memory_status()
         if args.action == "list":
             return {
                 "memories": [
@@ -105,6 +114,18 @@ def _print_result(args: argparse.Namespace, data: dict) -> None:
             print(state)
     elif args.check_config:
         print("Configuration is valid.")
+    elif args.action == "status":
+        enabled = "on" if data["enabled"] else "off"
+        print(f"Shared memory {enabled} · {data['entries']} entries")
+        used = data["used_tokens"]
+        budget = data["budget_tokens"]
+        if used is None:
+            reason = data["reason"].replace("_", " ")
+            print(f"Token count unavailable ({reason}) · budget {budget}")
+        elif data["over_budget_tokens"]:
+            print(f"{used}/{budget} tokens · {data['over_budget_tokens']} over budget")
+        else:
+            print(f"{used}/{budget} tokens · {data['remaining_tokens']} remaining")
     elif args.action in ("create", "add"):
         print(data["id"])
     elif args.action == "list":
@@ -187,6 +208,7 @@ def _parser() -> argparse.ArgumentParser:
     memories = commands.add_parser(
         "memory", help="manage notes shared across conversations"
     ).add_subparsers(dest="action", required=True)
+    memories.add_parser("status", help="show the shared profile's token capacity")
     memories.add_parser("add").add_argument("content")
     edit = memories.add_parser("edit")
     edit.add_argument("id", type=_identifier)

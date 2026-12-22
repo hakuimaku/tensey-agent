@@ -32,11 +32,22 @@ Use `error.code` for decisions. The message is for display and can change.
 | `conversation show ID` | `{"id":1,"name":"Untitled","turns":[{"user":"Hello","assistant":"Hi"}]}` |
 | `conversation rename ID NAME` | `{"id":1,"name":"Linux"}` |
 | `memory list` | `{"memories":[{"id":1,"content":"I use Linux"}]}` |
+| `memory status` | `{"enabled":true,"status":"ready","entries":1,"budget_tokens":512,"used_tokens":63,"remaining_tokens":449,"over_budget_tokens":0,"reason":null}` |
 | `memory edit ID TEXT` | `{"id":1,"content":"I use Linux"}` |
 | `conversation delete ID`, `memory delete ID` | `{"id":1,"deleted":true}` |
 
 IDs are positive integers. Lists show newest records first. Turns are in
 chronological order. Empty lists and conversations have empty arrays.
+
+`memory status --json` measures the entire shared profile against the
+configured budget, using the current system prompt, a fixed user prompt and
+the running model's chat template. `status` is `ready`, `over_budget` or
+`unavailable`. An empty profile has zero cost even when the model is stopped.
+When measurement is unavailable, `used_tokens`, `remaining_tokens` and
+`over_budget_tokens` are null and `reason` names the cause, for example
+`runtime_stopped`, `restart_required`, `busy` or `tokenizer_unavailable`.
+`enabled` controls inclusion in requests independently of capacity. The
+command never starts the model. List, add, edit and delete run offline.
 
 An empty conversation named `Untitled` is named when its first turn commits.
 The same completion supplies the title and answer. A valid initial `TITLE:`
@@ -55,7 +66,7 @@ or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
 {"version":1,"event":"start","conversation_id":1}
 {"version":1,"event":"delta","channel":"reasoning","text":"Checking the sum."}
 {"version":1,"event":"delta","channel":"content","text":"4\n"}
-{"version":1,"event":"done","finish_reason":"stop","usage":{"input_tokens":23,"output_tokens":8,"total_tokens":31},"history_saved":true}
+{"version":1,"event":"done","finish_reason":"stop","usage":{"input_tokens":23,"output_tokens":8,"total_tokens":31},"history_saved":true,"memory":{"status":"empty","budget_tokens":512,"used_tokens":0}}
 ```
 
 - `start` confirms argument parsing, before stdin or runtime checks.
@@ -68,6 +79,11 @@ or `--stdin`. Read complete lines as they arrive. Each line is one JSON object.
   interrupted. On `done`, `stop` means normal completion and `length` means
   the output hit a limit. Usage or individual counts can be null when
   unavailable. Only `history_saved: true` confirms a committed turn.
+- `done.memory.status` is `used`, `empty`, `disabled`, `over_budget`,
+  `insufficient_context` or `unavailable`. `used` means the full profile was
+  included in the request. `used_tokens` is its additional token cost measured
+  on the final request, or zero when omitted. The count can differ from the
+  reference measurement in `memory status`.
 - Send SIGINT, SIGTERM or SIGHUP to the CLI to cancel. Keep reading stdout
   until exit. A `cancelled` or `error` terminal event has `history_saved: false`.
   Clients may keep partial cancelled output visible in the current view as

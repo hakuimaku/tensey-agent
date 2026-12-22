@@ -53,6 +53,68 @@ class InferenceTests(unittest.TestCase):
         )
         self.verify.assert_called_once_with(self.service, 43)
 
+    def test_capacity_with_stopped_runtime_stays_offline(self):
+        storage.add_memory("Hồ sơ tiếng Việt")
+        with (
+            patch.object(runtime, "_locked", return_value=nullcontext()),
+            patch.object(runtime, "_service", return_value=None),
+            patch.object(runtime, "_manage") as manage,
+        ):
+            result = inference.memory_status()
+        self.assertEqual(
+            result,
+            {
+                "enabled": True,
+                "status": "unavailable",
+                "entries": 1,
+                "budget_tokens": 512,
+                "used_tokens": None,
+                "remaining_tokens": None,
+                "over_budget_tokens": None,
+                "reason": "runtime_stopped",
+            },
+        )
+        manage.assert_not_called()
+        self.client.input_tokens.assert_not_called()
+
+    def test_capacity_recounts_after_edits_and_model_change(self):
+        note = storage.add_memory("Arch Linux")
+        self.client.input_tokens.side_effect = [20, 550, 30, 40]
+        with (
+            patch.object(inference, "load_config", return_value=self.config),
+            patch.object(
+                runtime, "tokenizer_session", return_value=nullcontext(43)
+            ) as session,
+        ):
+            over = inference.memory_status()
+            storage.edit_memory(note, "Tôi dùng Linux")
+            self.config["model"]["path"] = "/test/second.gguf"
+            session.return_value = nullcontext(44)
+            ready = inference.memory_status()
+        self.assertEqual(
+            (
+                over["status"],
+                over["used_tokens"],
+                over["remaining_tokens"],
+                over["over_budget_tokens"],
+            ),
+            ("over_budget", 530, 0, 18),
+        )
+        self.assertEqual(
+            (
+                ready["status"],
+                ready["used_tokens"],
+                ready["remaining_tokens"],
+                ready["over_budget_tokens"],
+            ),
+            ("ready", 10, 502, 0),
+        )
+        measured = json.loads(self.client.input_tokens.call_args.args[0])
+        self.assertTrue(
+            measured["messages"][0]["content"].endswith('["Tôi dùng Linux"]')
+        )
+        self.client.stream.assert_not_called()
+
     def test_first_title_uses_one_stream_and_preserves_the_answer(self):
         cid = storage.create_conversation()
         self.config["runtime"]["reasoning"] = "on"

@@ -7,8 +7,9 @@ from contextlib import contextmanager
 
 from . import runtime, storage
 from .client import BackendError, Client
-from .context import build_request
-from .protocol import AgentError
+from .config import load_config
+from .context import build_request, profile_tokens
+from .protocol import AgentError, RuntimeSetupError
 
 
 @contextmanager
@@ -34,6 +35,45 @@ def _release(client: Client, service: runtime.Service) -> None:
                 time.sleep(0.05)
     except (OSError, RuntimeError, ValueError):
         runtime.stop_if_current(service)
+
+
+def memory_status() -> dict:
+    config = load_config()
+    memory = config["memory"]
+    notes = [note for _, note in storage.memories()]
+    budget = memory["max_context_tokens"]
+    used = 0 if not notes else None
+    reason = None
+    if notes:
+        settings = config["runtime"]
+        timeout = min(settings["request_timeout"], 3)
+        try:
+            with _deadline(timeout), runtime.tokenizer_session(config) as pid:
+                if pid is None:
+                    reason = "runtime_stopped"
+                else:
+                    client = Client(pid, settings["port"], timeout)
+                    used = profile_tokens(config, notes, client.input_tokens)
+        except AgentError as error:
+            reason = error.code
+        except (OSError, RuntimeError, RuntimeSetupError):
+            reason = "tokenizer_unavailable"
+        if reason is not None:
+            used = None
+
+    status = (
+        "unavailable" if used is None else "over_budget" if used > budget else "ready"
+    )
+    return {
+        "enabled": memory["enabled"],
+        "status": status,
+        "entries": len(notes),
+        "budget_tokens": budget,
+        "used_tokens": used,
+        "remaining_tokens": None if used is None else max(0, budget - used),
+        "over_budget_tokens": None if used is None else max(0, used - budget),
+        "reason": reason,
+    }
 
 
 def ask(
@@ -95,7 +135,7 @@ def ask(
                     conversation_id
                 )
                 header = "" if first else None
-                body = build_request(
+                body, memory = build_request(
                     config,
                     prompt,
                     conversation_id,
@@ -129,4 +169,9 @@ def ask(
                     title = " ".join(source.split())[:80].rstrip() or "New chat"
                 storage.save_turn(conversation_id, prompt, answer, title=title)
                 saved = True
-        return {"finish_reason": reason, "usage": usage, "history_saved": saved}
+        return {
+            "finish_reason": reason,
+            "usage": usage,
+            "history_saved": saved,
+            "memory": memory,
+        }
