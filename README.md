@@ -34,6 +34,8 @@ immediately. Use Ctrl+C to cancel a request.
 Text mode writes only the answer as UTF-8 without adding a newline. Errors
 go to stderr. Use `ask --jsonl` for separate content and reasoning deltas,
 token counts, history status and a final `done`, `error` or `cancelled` event.
+A client can display the partial text of a cancelled response in the current
+view. Cancellation does not save a history turn.
 
 ## Integration
 
